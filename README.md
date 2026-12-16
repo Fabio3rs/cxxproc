@@ -1,12 +1,12 @@
-# cxxproc — protótipo de subprocessos em C++23
+# cxxproc — a C++23 subprocess prototype
 
-Biblioteca independente com módulos C++ e dois backends nativos. O núcleo oferece execução, ambiente, redirecionamentos, pipes, cancelamento e captura. O módulo opcional `cxxproc.iostream` acrescenta `std::istream`/`std::ostream`.
+cxxproc is a standalone C++23 module library for starting and managing subprocesses on Linux and Windows. It supports one-shot command execution, persistent child processes, binary pipes, environment overrides, redirection, and cancellation. Optional modules provide iostream adapters, buffered reads, pipelines, and experimental terminal and asynchronous I/O support.
 
-O projeto foi criado como protótipo para avaliar arquitetura, ergonomia e comportamento. O Linux foi executado e medido. O backend Windows passou nos testes com Clang, MinGW-w64 e Wine. A execução no Windows nativo e o build com MSVC ainda precisam ser validados. Consulte [a pesquisa e o contrato](docs/research.md) e [a validação](docs/validation.md).
+The project is a prototype for evaluating the API and its native backends. Linux has been tested and benchmarked. Windows tests have run with Clang, MinGW-w64, and Wine. Native Windows execution and MSVC builds remain pending. See the [design notes](docs/research.md) and [validation results](docs/validation.md).
 
-## Executar e capturar
+## Run a command and capture its output
 
-Para executar um comando e aguardar a saída, use `run()`. Este exemplo requer Git no `PATH`.
+Use `run()` to launch a command, capture stdout and stderr, and wait for it to exit. This example requires Git on `PATH`.
 
 ```cpp
 #include <chrono>
@@ -32,15 +32,13 @@ int main() {
 }
 ```
 
-Um comando que termina com código diferente de zero ainda produz um `completion`. Use `!r` para detectar um erro da chamada e `r->success()` para verificar o resultado do comando.
+An unsuccessful exit still produces a `completion`. Check `!r` for an operational error and `r->success()` for the command's exit status. Check `stdout_truncated`, `stderr_truncated`, and `output_incomplete` when you need complete output.
 
-Os argumentos excluem `argv[0]`. Não há shell implícito. O ambiente e o cwd do pai permanecem intactos. Por padrão, os três streams são pipes; `run()`/`communicate()` fecham stdin após enviar `input`, inclusive quando ele está vazio.
+The `args` list starts after `argv[0]`. The library launches the executable directly and applies environment and working directory settings to the child. All three standard streams default to pipes. `run()` and `communicate()` close stdin after sending `input`, including when it is empty.
 
-Verifique também `stdout_truncated`, `stderr_truncated` e `output_incomplete` quando a integridade da saída capturada for necessária.
+## Build
 
-## Compilar
-
-Para usar `import std` no Linux, o caminho validado usa glibc ≥ 2.34, Clang 23.1.2 com `clang-scan-deps`, CMake 4.5.1 e Ninja. O GCC 14.2 foi testado em Release com headers. O CMake do projeto declara mínimo 3.28; essa versão mínima não foi testada. Nenhuma biblioteca de runtime externa é necessária além das bibliotecas do sistema e da biblioteca padrão C++.
+The validated Linux configuration for `import std` uses glibc 2.34 or later, Clang 23.1.2 with `clang-scan-deps`, CMake 4.5.1, and Ninja. GCC 14.2 was tested in Release with standard library headers. The declared CMake minimum is 3.28 and remains untested. Runtime dependencies are limited to the system libraries and the C++ standard library.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
@@ -51,7 +49,7 @@ ctest --test-dir build --output-on-failure
 ./build/cxxproc_interactive ./build/cxxproc_test_child
 ```
 
-No Windows, use um terminal de desenvolvimento MSVC com CMake e Ninja disponíveis:
+On Windows, use an MSVC developer terminal with CMake and Ninja available. This configuration is pending validation. The Windows target links against `bcrypt` and `advapi32`.
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl
@@ -59,57 +57,53 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Esse comando Windows é o gate a executar, não um resultado já confirmado. O alvo usa as bibliotecas nativas `bcrypt` e `advapi32`.
-
-Para usar uma cópia do repositório em `external/cxxproc` com um alvo `my_app` já definido:
+To use a checkout under `external/cxxproc`, add it after defining your application target.
 
 ```cmake
 add_subdirectory(external/cxxproc)
 target_link_libraries(my_app PRIVATE cxxproc::cxxproc)
-# Acrescentar somente se houver import cxxproc.iostream:
+# Add this when importing cxxproc.iostream.
 # target_link_libraries(my_app PRIVATE cxxproc::iostream)
 ```
 
-Opções CMake:
-
-| Opção | Padrão | Efeito |
+| CMake option | Default | Effect |
 |---|---|---|
-| `CXXPROC_BUILD_IOSTREAM` | `ON` | Constrói o adaptador separado |
-| `CXXPROC_BUILD_BUFFERED` | `ON` | Constrói o leitor bufferizado opcional |
-| `CXXPROC_BUILD_PIPELINE` | `ON` | Constrói o módulo opcional de pipelines |
-| `CXXPROC_BUILD_ASYNC` | `ON` | Constrói o reactor experimental no Linux |
-| `CXXPROC_BUILD_PTY` | `ON` | Constrói o módulo experimental PTY/ConPTY |
-| `CXXPROC_BUILD_TESTS` | `ON` | Constrói testes C++ de integração |
-| `CXXPROC_BUILD_EXTERNAL_TESTS` | `OFF` | Registra testes de integração com ferramentas instaladas em Linux nativo |
-| `CXXPROC_BUILD_BENCHMARKS` | `ON` | Constrói benchmarks reproduzíveis |
-| `CXXPROC_BUILD_EXAMPLES` | `ON` | Constrói exemplos completos |
-| `CXXPROC_IMPORT_STD` | `AUTO` | Prefere o módulo nativo, compila a interface local com Clang e libstdc++ se faltar o manifesto ou usa headers nas demais configurações sem suporte |
+| `CXXPROC_BUILD_IOSTREAM` | `ON` | Build the iostream adapters |
+| `CXXPROC_BUILD_BUFFERED` | `ON` | Build the buffered reader |
+| `CXXPROC_BUILD_PIPELINE` | `ON` | Build the pipeline module |
+| `CXXPROC_BUILD_ASYNC` | `ON` | Build the experimental Linux reactor |
+| `CXXPROC_BUILD_PTY` | `ON` | Build the experimental PTY/ConPTY module |
+| `CXXPROC_BUILD_TESTS` | `ON` | Build the C++ integration tests |
+| `CXXPROC_BUILD_EXTERNAL_TESTS` | `OFF` | Register tests for installed tools on native Linux |
+| `CXXPROC_BUILD_BENCHMARKS` | `ON` | Build the benchmarks |
+| `CXXPROC_BUILD_EXAMPLES` | `ON` | Build the examples |
+| `CXXPROC_IMPORT_STD` | `AUTO` | Select the standard library module or header fallback |
 
-### Usar `import std`
+### Use `import std`
 
-Com CMake ≥ 4.5, o projeto usa o manifesto da biblioteca padrão quando disponível. Se o Clang não encontrar `libstdc++.modules.json`, o CMake compila [a interface local](cmake/std.cppm) com os headers instalados e inclui o inicializador em `cxxproc`. A interface veio do `webcalendar` e deriva da libstdc++ 15.2. As [licenças](cmake/licenses/) acompanham o código. As APIs disponíveis dependem dos headers. No MinGW, alguns wrappers C de formatação e tempo têm ligação interna e ficam fora das exportações.
+With CMake 4.5 or later, the build uses the standard library's module manifest when available. If Clang cannot find `libstdc++.modules.json`, CMake compiles the [bundled interface](cmake/std.cppm) against the installed headers and includes its initializer in cxxproc. The interface comes from webcalendar and derives from libstdc++ 15.2. Available APIs depend on the installed headers. The MinGW build excludes C formatting and time wrappers that have internal linkage. See the accompanying [licenses](cmake/licenses/).
 
-Use `-DCXXPROC_IMPORT_STD=ON` para exigir o módulo ou `OFF` para usar headers nos fragmentos globais. Se um build anterior salvou `OFF`, reconfigure com `-DCXXPROC_IMPORT_STD:STRING=AUTO`. A seleção automática verifica o manifesto durante a configuração. Se a interface for incompatível com os headers instalados, a compilação reportará o erro.
+Set `-DCXXPROC_IMPORT_STD=ON` to require the module or `-DCXXPROC_IMPORT_STD=OFF` to use headers in the global module fragments. To reset a cached choice, configure with `-DCXXPROC_IMPORT_STD:STRING=AUTO`. CMake checks the manifest during configuration. An interface incompatible with the installed headers produces a build error.
 
-O [teste de importação](tests/import_std.cpp) mostra como usar `import std;` junto com `import cxxproc;`. Para reproduzir o teste cruzado com MinGW e Wine, consulte [a validação](docs/validation.md#mingw-e-wine).
+The [import test](tests/import_std.cpp) uses `import std;` and `import cxxproc;` in one translation unit. See the [MinGW and Wine build](docs/validation.md#mingw-and-wine) for cross-compilation instructions.
 
-## Ambiente e redirecionamento
+## Environment and redirection
 
-Os próximos três programas recebem em `argv[1]` o caminho do [executável auxiliar](tests/child.cpp) compilado com os testes. Para testar o exemplo abaixo no Linux, salve-o como `ambiente.cpp` na raiz do repositório e acrescente ao fim do `CMakeLists.txt`:
+The next three examples take the path to the [test helper](tests/child.cpp) as their sole argument. To build the environment example on Linux, save it as `environment.cpp` at the repository root and add these lines to `CMakeLists.txt`.
 
 ```cmake
-add_executable(ambiente ambiente.cpp)
-target_link_libraries(ambiente PRIVATE cxxproc::cxxproc)
+add_executable(environment environment.cpp)
+target_link_libraries(environment PRIVATE cxxproc::cxxproc)
 ```
 
-Com a configuração padrão da seção [Compilar](#compilar), execute a partir da raiz do projeto:
+From the repository root, using the default [build configuration](#build), run the following commands.
 
 ```sh
-cmake --build build --target ambiente cxxproc_test_child
-./build/ambiente ./build/cxxproc_test_child
+cmake --build build --target environment cxxproc_test_child
+./build/environment ./build/cxxproc_test_child
 ```
 
-O modo `env` imprime as variáveis solicitadas. Este programa grava `MODE=release` e `EMPTY_VALUE=` em `cxxproc-env.log` no diretório atual, substituindo o conteúdo anterior.
+The helper's `env` mode prints the requested variables. The example replaces the contents of `cxxproc-env.log` in the current directory with `MODE=release` and `EMPTY_VALUE=`.
 
 ```cpp
 #include <iostream>
@@ -130,13 +124,13 @@ int main(int argc, char** argv) {
 }
 ```
 
-Use `std::nullopt` para remover uma variável herdada e `""` para mantê-la com valor vazio. Os arquivos relativos de redirecionamento usam o cwd do filho. `inherit()`, `pipe()`, `null()` e `file(path, append)` estão disponíveis para os três streams; `to_stdout()` é exclusivo de stderr.
+Use `std::nullopt` to unset an inherited variable and `""` to set an empty value. Relative redirection paths resolve against the child's working directory. All three standard streams support `inherit()`, `pipe()`, `null()`, and `file(path, append)`. Only stderr supports `to_stdout()`.
 
-`search_path=true` pesquisa no `PATH` efetivo do filho, depois dos overrides de ambiente. Sem `PATH`, uma pesquisa de nome simples falha. Entradas vazias de `PATH` representam o cwd do filho. Um caminho com diretório, ou `search_path=false`, permite execução sem pesquisa. No Windows, nomes sem extensão recebem `.exe`; não se usa `PATHEXT` nem um interpretador de comandos.
+With `search_path=true`, a bare executable name is looked up in the child's effective `PATH` after environment overrides. An empty entry represents the child's working directory. If `PATH` is unset, bare-name lookup fails. Pass a path containing a directory component or set `search_path=false` to bypass lookup. Windows appends `.exe` to extensionless names and launches them directly, independently of `PATHEXT`.
 
-Use `cxxproc::which(program, options)` para consultar o [mesmo resolvedor de executáveis](docs/evolution.md#e5--descoberta-de-executáveis) antes de criar um processo.
+Use `cxxproc::which(program, options)` to run the [same executable lookup](docs/evolution.md#e5--executable-discovery) without starting a process.
 
-## Entrada e saída em fluxo
+## Stream binary input and output
 
 ```cpp
 #include <chrono>
@@ -171,13 +165,13 @@ int main(int argc, char** argv) {
 }
 ```
 
-Para observar dados via callback, configure os streams desejados como `pipe()`. A visão dos bytes vale apenas durante a chamada. Um bloco pode terminar no meio de uma linha, de uma mensagem ou de uma sequência UTF-8. O callback executa no thread chamador e deve retornar para o pump continuar.
+Set each stream you want to observe to `pipe()`. The byte view is valid for the duration of the callback. A chunk can end anywhere, including partway through a line, message, or UTF-8 sequence. The callback runs on the calling thread, and I/O resumes when it returns.
 
-A entrada é emprestada até a função retornar. `std::string_view` preserva NUL quando construído com tamanho explícito. A saída capturada também preserva bytes; não há transcodificação ou normalização de fim de linha.
+The input storage must stay valid until the call returns. A sized `std::string_view` preserves embedded NUL bytes. Output is delivered byte for byte, including its original line endings and encoding.
 
-## Uso interativo com iostream
+## Keep a process open with iostreams
 
-Use `spawn()` para manter o processo aberto entre mensagens. O modo `lines` responde a cada linha com o prefixo `reply:`. Vincule este programa a `cxxproc::iostream`.
+Use `spawn()` for a child that handles multiple requests. The helper's `lines` mode responds to each input line with the prefix `reply:`. Link this example against `cxxproc::iostream`.
 
 ```cpp
 #include <chrono>
@@ -209,54 +203,43 @@ int main(int argc, char** argv) {
         std::cout << reply << '\n';
     }
 
-    if (!input.finish()) return 1; // EOF para o filho sair do loop de leitura
+    if (!input.finish()) return 1; // Send EOF so the child leaves its read loop.
     auto status = child->wait(2s);
     return status && status->success() ? 0 : 1;
 }
 ```
 
-A saída esperada é `reply:hello` seguida de `reply:again`, em linhas separadas. Veja também [o exemplo com exceções de stream](examples/interactive.cpp).
+The expected output is `reply:hello` and `reply:again` on separate lines. For a version that uses stream exceptions, see the [interactive example](examples/interactive.cpp).
 
-Transmissões volumosas simultâneas exigem `communicate()` ou um consumidor que atenda todos os canais; a presença de streams não cria esse agendamento.
+For large simultaneous transfers, use `communicate()` or service all active channels concurrently in your own code. The stream adapters perform I/O on demand.
 
-Entrada tem buffer de 8 KiB por padrão. Saída não adiciona buffer por padrão; `buffer_size=8192` agrupa inserções pequenas. `flush()` envia os bytes pendentes sem fechar stdin. `finish()`/`close()` enviam, fecham e retornam erros; o destrutor apenas fecha, sem escrita potencialmente bloqueante. Com buffer opcional, chame `finish()` explicitamente.
+`pipe_istream` buffers 8 KiB by default. `pipe_ostream` is unbuffered by default. Set `buffer_size=8192` to batch small writes. `flush()` sends pending bytes and leaves stdin open. `finish()` and `close()` send pending bytes, close the endpoint, and report errors. The destructor closes the endpoint and discards pending bytes, so call `finish()` explicitly when using output buffering.
 
-Os adaptadores recebem propriedade exclusiva dos endpoints e não são movíveis. Um endpoint transferido por `take_*()` deixa de ser atendido por `communicate()`.
+The stream adapters are non-movable and own their endpoints exclusively. After `take_*()`, the caller is responsible for servicing the transferred channel.
 
-Para enquadrar dados binários ou linhas com um prazo por operação, use o [leitor bufferizado](docs/evolution.md#e2--leitor-bufferizado).
+Use [`cxxproc.buffered`](docs/evolution.md#e2--buffered-reader) to read lines or frame binary messages with one deadline per operation. Use [`cxxproc.pipeline`](docs/evolution.md#e6--pipelines) to connect subprocesses directly through native pipes and collect each stage's status. For communication beyond the standard streams, see [additional channels](docs/evolution.md#e7--additional-channels).
 
-O módulo [`cxxproc.pipeline`](docs/evolution.md#e6--pipelines) conecta subprocessos por pipes nativos e conserva o status individual de cada estágio.
+## Process lifecycle and limits
 
-Para canais além dos streams padrão, consulte [o mapeamento de descritores Linux e handles Windows](docs/evolution.md#e7--canais-adicionais).
+A `process` owns its direct child. `wait()` waits for exit. `communicate()` also services the pipes it owns. Destroying a live process terminates it and collects its status. Set `.process_group = cxxproc::group::new_group` to opt in to [descendant management](docs/evolution.md#e4--process-groups-and-descendants).
 
-## Ciclo de vida e limites
+[`shutdown()`](docs/evolution.md#e3--cooperative-and-forced-shutdown) drains owned output pipes while waiting for the child and can escalate to forced termination if configured. The `communicate()` timeout starts after spawn and covers the data exchange. Timeout or cancellation terminates the direct child or its opted-in group and returns any partial output. OS cleanup and callbacks can extend the elapsed time. A separate drain deadline bounds the wait after the child exits if a descendant still holds a pipe open.
 
-O objeto `process` possui o filho direto. `wait()` somente espera; `communicate()` atende os pipes e espera. Destruir um processo ainda ativo o encerra e recolhe seu status. O gerenciamento de descendentes é opt-in com `.process_group = cxxproc::group::new_group`. Consulte [os contratos de grupos](docs/evolution.md#e4--grupos-e-descendentes).
+The default capture limit is 8 MiB per stream and applies to bytes retained in memory. By default, excess output is discarded while draining continues. Choose `overflow_policy::terminate` to terminate the child when the limit is exceeded.
 
-`shutdown()` drena os pipes próprios enquanto aguarda a saída do filho e permite autorizar encerramento forçado após os prazos configurados. Consulte o [contrato de encerramento](docs/evolution.md#e3--encerramento-cooperativo-e-forçado).
+Set `collect_usage=true` in `command` to request [resource usage at exit](docs/evolution.md#e10--resource-usage-and-observability).
 
-O timeout de `communicate()` começa após o spawn e inclui a troca de dados. Cancelamento e timeout encerram o filho direto ou o grupo opt-in e retornam a saída parcial. Limpeza pelo sistema operacional e callbacks não têm garantia de tempo real. Um prazo separado de drenagem após a saída do filho evita espera indefinida quando um descendente retém um pipe.
+## Repository layout
 
-O limite padrão de captura é 8 MiB por stream. O comportamento padrão trunca a retenção e continua drenando; `overflow_policy::terminate` encerra o filho ao exceder o limite. O limite controla bytes retidos, não o RSS exato.
-
-Use `collect_usage=true` em `command` para consultar [métricas de encerramento](docs/evolution.md#e10--recursos-e-observabilidade).
-
-Veja também os [testes externos opcionais](docs/evolution.md#integrações-externas-opcionais) com Git, Neovim, LLVM e ferramentas de terminal.
-
-O [benchmark de transporte](docs/evolution.md#benchmarks-de-transporte-completos) mede criação, encerramento, leitura e pipelines em tamanhos de 16 B a 16 MiB.
-
-## Organização
-
-| Arquivo | Responsabilidade |
+| Path | Contents |
 |---|---|
-| `src/cxxproc.cppm` | API pública e contratos |
-| `src/cxxproc_common.cpp` | `run()` e escrita completa com deadline |
-| `src/cxxproc_posix.cpp` | Backend Linux |
-| `src/cxxproc_windows.cpp` | Backend Windows |
-| `src/cxxproc.iostream.cppm` | Adaptadores de streams |
-| `tests/*.cpp` | Fixtures e testes reais de subprocessos |
-| `bench/*.cpp` | Benchmarks de transporte e streams |
-| `docs/research.md` | Decisões, referências, alternativas e evolução |
-| `docs/validation.md` | Evidência e limites da validação |
-
-Os backends são implementation units do módulo `cxxproc`; não existem headers públicos correspondentes nem arquivos `.inc`. O adaptador contém suas definições no próprio `.cppm`.
+| `src/cxxproc.cppm` | Public API and contracts |
+| `src/cxxproc_common.cpp` | Common operations, including `run()` and deadline-aware writes |
+| `src/cxxproc_posix.cpp` | Linux module implementation unit |
+| `src/cxxproc_windows.cpp` | Windows module implementation unit |
+| `src/cxxproc.iostream.cppm` | Stream adapter interface and implementation |
+| `tests/` | C++ subprocess fixtures and integration tests |
+| `bench/` | C++ transport and stream benchmarks |
+| [Design notes](docs/research.md) | Design decisions, sources, and alternatives |
+| [Validation](docs/validation.md) | Test results and platform coverage |
+| [Prototype evolution](docs/evolution.md) | API contracts, [optional external integrations](docs/evolution.md#optional-external-integrations), and [transport benchmarks](docs/evolution.md#transport-benchmarks) covering 16 B to 16 MiB |

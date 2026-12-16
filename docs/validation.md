@@ -1,48 +1,45 @@
-# Validação e medições
+# Validation and measurements
 
-Data: 13 de dezembro de 2026. Resultado do protótipo entregue, sem execução em Windows real.
+The baseline below was recorded on December 13, 2026. Later MinGW and Wine results are included at the end. See [prototype evolution](evolution.md#final-validation-matrix) for the later validation matrix. Native Windows execution remains pending.
 
-## Matriz efetivamente verificada
+## Baseline validation matrix
 
-| Verificação | Resultado | Alcance |
+| Check | Result | Coverage |
 |---|---|---|
-| Linux, módulos reais, Release | Passou | GCC 14.2, CMake 4.5.1, Ninja 1.13.2 |
-| Integração de processos | 31 cenários passaram | Filhos reais, sem mocks |
-| Casos nativos Linux | 5 cenários passaram | stdio fechado, CLOEXEC e SIGPIPE |
-| Adaptador iostream | 8 cenários passaram | Buffering, bytes, EOF, erros, cancelamento e fechamento |
-| Exemplos `capture` e `interactive` | Passaram | Execução de CMake e protocolo `lines` do fixture |
-| ASan + UBSan | Os 44 cenários passaram | Unidades temporárias sem declarações de módulo; fixture compilado normalmente |
-| LeakSanitizer | Não validado | Diagnóstico fatal de incompatibilidade com ptrace; desativado nessa rodada |
-| Windows, compilação/link cruzados | Passaram | Clang 22.1.8 fornecido por Zig 0.17.1, alvo `x86_64-windows-gnu`, unidades temporárias sem declarações de módulo |
-| Runtime Windows | Não executado | Handles, overlapped, races e EOF precisam de execução real |
-| Módulos com MSVC / Clang-cl | Não executado | O build CMake está preparado; falta o gate nesses toolchains |
-| `CXXPROC_IMPORT_STD=ON` | Passou em 16/12/2026 | Clang 23.1.2 com libstdc++ 14 em Linux e libstdc++ 13 no MinGW-w64 |
+| Linux Release with C++ modules | Passed | GCC 14.2, CMake 4.5.1, Ninja 1.13.2 |
+| Process integration | 31 scenarios passed | Real child processes |
+| Native Linux edge cases | 5 scenarios passed | Closed stdio, CLOEXEC, and SIGPIPE |
+| iostream adapter | 8 scenarios passed | Buffering, binary I/O, EOF, errors, cancellation, and close |
+| `capture` and `interactive` examples | Passed | CMake execution and the helper's `lines` protocol |
+| ASan and UBSan | 44 scenarios passed | Temporary non-modular translation units, with an uninstrumented child fixture |
+| LeakSanitizer | Pending | Disabled after a fatal ptrace incompatibility diagnostic |
+| Windows cross-build and link | Passed | Clang 22.1.8 via Zig 0.17.1, `x86_64-windows-gnu`, temporary non-modular translation units |
+| Native Windows runtime | Pending | Handle inheritance, overlapped I/O, cancellation races, and EOF |
+| Modules with MSVC or Clang-cl | Pending | Native toolchain runs |
+| `CXXPROC_IMPORT_STD=ON` | Passed on December 16, 2026 | Clang 23.1.2, libstdc++ 14 on Linux and libstdc++ 13 on MinGW-w64 |
 
-O kernel usado foi Linux 6.18.64, x86-64, com glibc 2.41. Os testes de CTest concluíram em aproximadamente 0,79 s na execução registrada. O tempo não é um requisito de desempenho. O log dessa execução está em `test-log-linux.txt`.
+The baseline used Linux 6.18.64 on x86-64 with glibc 2.41. CTest took about 0.79 s in the recorded run. See the [test log](test-log-linux.txt).
 
-## Cobertura de comportamento
+## Behavior covered
 
-Os testes incluem:
+- Empty stdin, delayed child reads after a final write and close, and binary transfers containing every byte value.
+- A child that fills both output pipes before reading, with input larger than pipe capacity.
+- Empty arguments, spaces, quotes, backslashes, and literal metacharacters.
+- Nonzero exits, missing executables, and rejection of embedded NUL.
+- Environment replacement and removal, empty values, working directory changes, and lookup against the child's effective `PATH`.
+- Capture limits while draining, callbacks without capture, and termination on overflow.
+- Deadlines for idle children and continuous producers, and cancellation with a stop token.
+- Early child-side stdin close and SIGPIPE handling.
+- Redirection to and from files, append mode, merged stderr, null devices, and inherited streams.
+- Waiting without draining, cached status, manual I/O timeouts, and write-all deadlines.
+- Cleanup after a callback exception, destruction, and move assignment.
+- Bounded drain with a descendant holding a pipe open and stable descriptor counts over 25 repetitions.
+- Closed parent descriptors 0, 1, and 2, inherited stdio marked CLOEXEC, and preservation of pending SIGPIPE, masks, and signal disposition.
+- Stream formatting, `peek()`, `unget()`, large reads, request/response with flush, EOF versus error, broken pipes, writes after close, and error propagation from `finish()`.
 
-- stdin vazio fechado corretamente e transferência binária com todos os valores de byte, inclusive NUL.
-- Escrita curta seguida de fechamento enquanto o filho adia a leitura.
-- Filho que enche stdout e stderr antes de começar a ler stdin; o pai envia entrada maior que a capacidade dos pipes.
-- Argumentos vazios, espaços, aspas, barras e metacaracteres preservados como argumentos.
-- Código de saída diferente de zero, executável ausente e rejeição de NUL embutido.
-- Ambiente substituído, variável removida, valor vazio, cwd independente e pesquisa no PATH do filho.
-- Captura limitada que continua drenando, callback sem captura e término por overflow.
-- Timeout de filho ocioso e de produtor continuamente ativo; cancelamento por stop token.
-- stdin fechado pelo filho antes do envio completo, sem encerrar o pai por SIGPIPE.
-- Arquivos de entrada/saída, append, merge de stderr, null e herança.
-- Espera sem drenar, status em cache, operações manuais com timeout e escrita completa com deadline.
-- Limpeza depois de exceção do callback, destruição e atribuição por movimento.
-- Drenagem limitada quando um descendente retém pipe e ausência de crescimento na contagem de descritores em 25 execuções repetidas.
-- stdio 0/1/2 do pai fechado, herança de stdio marcado CLOEXEC, sinal SIGPIPE previamente pendente e máscara/disposição preservadas.
-- Formatação por stream, `peek`, `unget`, leituras grandes, protocolo com flush, EOF distinto de erro, pipe quebrado, escrita depois de close e propagação de erro por finish.
+The baseline compiled a Windows test for exit code 259, which also represents `STILL_ACTIVE`. Windows runtime execution was pending at that point. Unicode and case-insensitive environment behavior still need native validation.
 
-No Windows, também está preparado um teste para exit code 259, que não pode ser confundido com processo ativo. Ele foi compilado, mas não executado. Unicode e ambiente sem distinção de caixa continuam como gates adicionais de runtime Windows.
-
-## Comandos do caminho modular
+## Module build
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -52,13 +49,11 @@ ctest --test-dir build --output-on-failure
 ./build/cxxproc_interactive ./build/cxxproc_test_child
 ```
 
-Os builds padrão produziram um warning do GCC ao importar tipos da biblioteca padrão sobre atributos de `std::auto_ptr`. O protótipo não usa `auto_ptr`. Não foram adicionadas flags para esconder esse diagnóstico.
+GCC emitted a warning about attributes on `std::auto_ptr` while importing standard-library types. The project built with the normal warning settings.
 
-## Sanitizadores e a limitação do compilador
+## Sanitizers
 
-A tentativa de compilar os módulos com GCC 14.2 e `-fsanitize=address,undefined` terminou com erro interno em `cp/module.cc:9476`, durante a emissão da interface. Isso impediu validar diretamente essa combinação de módulos e instrumentação.
-
-Para verificar o comportamento instrumentado, `tools/validation-amalgamation.cmake` gerou arquivos temporários com o mesmo código e sem as declarações `module`/`import`. Essa estratégia não valida a semântica de módulos. Ela permitiu executar a implementação, o adaptador e os testes sob ASan e UBSan; o build modular Release continuou sendo verificado separadamente.
+GCC 14.2 produced an internal compiler error in `cp/module.cc:9476` while emitting the module interface with `-fsanitize=address,undefined`. The sanitizer run used temporary translation units generated by `tools/validation-amalgamation.cmake` from the same implementation, with `module` and `import` declarations removed. The modular Release build was validated separately.
 
 ```sh
 cmake -DBACKEND=posix -DOUTPUT_DIR=build-validation \
@@ -79,11 +74,11 @@ ASAN_OPTIONS=detect_leaks=0 ./build-validation/iostream-tests ./build/cxxproc_te
 ASAN_OPTIONS=detect_leaks=0 ./build-validation/posix-edge-tests ./build/cxxproc_test_child
 ```
 
-Não apareceram diagnósticos de acesso inválido ou comportamento indefinido nessa execução. Como o LeakSanitizer não pôde executar, isso não constitui uma análise de vazamentos de heap. A fixture não foi instrumentada nessa rodada; o alvo da verificação foi a biblioteca no processo pai.
+ASan and UBSan reported no invalid accesses or undefined behavior in the parent-side code during that run. LeakSanitizer was disabled and the child fixture was uninstrumented.
 
-## Compilação cruzada Windows
+## Windows cross-compilation
 
-Também foram geradas unidades temporárias do backend Windows. Ambas as aplicações de teste compilaram e linkaram, incluindo as dependências nativas. O executável produzido foi identificado como PE32+ x86-64.
+The initial cross-build produced two PE32+ x86-64 test executables with the native dependencies linked in. It caught an ambiguous conversion involving `string_view` and `filesystem::path`, which was corrected before packaging.
 
 ```sh
 cmake -DBACKEND=windows -DOUTPUT_DIR=build-cross-final \
@@ -98,62 +93,54 @@ zig c++ -target x86_64-windows-gnu -std=c++23 -O2 \
   -lbcrypt -ladvapi32 -o build-cross-final/iostream-tests.exe
 ```
 
-No ambiente da pesquisa, o driver foi chamado como `python3 -m ziglang`; isso é apenas a forma de invocar o toolchain instalado, sem participação de Python na biblioteca, nos fixtures ou nos testes C++.
+The installed Zig distribution was invoked as `python3 -m ziglang`. The library, fixture, and tests are C++.
 
-Essa verificação pegou uma ambiguidade entre conversões para `string_view` e `filesystem::path`, corrigida antes do pacote final. Não demonstra conformidade do build modular Windows nem comportamento do kernel em runtime.
-
-## Benchmark de saída
-
-Comando:
+## Output benchmark
 
 ```sh
 ./build/cxxproc_bench ./build/cxxproc_test_child 16 9
 ```
 
-Cada amostra transmite 16 MiB em stdout e 16 MiB em stderr, totalizando 32 MiB. O tempo inclui spawn, drenagem e espera. O modo de callback somente conta bytes; o modo de captura retém a saída. Cada caso tem nove medições, exceto o teste de spawn, que tem 45. O código verifica contadores e status em cada amostra. Valores completos, incluindo mínimo e p95, constam em `benchmark-linux.csv`.
+Each sample sends 16 MiB on stdout and 16 MiB on stderr, for a total of 32 MiB. Timing includes process creation, draining, and waiting. The callback path counts bytes, and the capture path retains them in strings. Each case has nine samples except the spawn case, which has 45. Every sample checks the byte counts and exit status. See [benchmark-linux.csv](benchmark-linux.csv) for raw minima and p95 values.
 
-| Caminho | Buffer do pai | Mediana | Vazão calculada |
+| Path | Parent buffer | Median | Calculated throughput |
 |---|---:|---:|---:|
-| Callback sem captura | 4 KiB | 33,684 ms | 950 MiB/s |
-| Callback sem captura | 64 KiB | 15,548 ms | 2.058 MiB/s |
-| Callback sem captura | 256 KiB | 14,162 ms | 2.260 MiB/s |
-| Captura em strings | 4 KiB | 62,280 ms | 514 MiB/s |
-| Captura em strings | 64 KiB | 29,536 ms | 1.083 MiB/s |
-| Captura em strings | 256 KiB | 26,206 ms | 1.221 MiB/s |
+| Callback without capture | 4 KiB | 33.684 ms | 950 MiB/s |
+| Callback without capture | 64 KiB | 15.548 ms | 2,058 MiB/s |
+| Callback without capture | 256 KiB | 14.162 ms | 2,260 MiB/s |
+| String capture | 4 KiB | 62.280 ms | 514 MiB/s |
+| String capture | 64 KiB | 29.536 ms | 1,083 MiB/s |
+| String capture | 256 KiB | 26.206 ms | 1,221 MiB/s |
 
-Criar e esperar o fixture que retorna imediatamente, com três pipes configurados, teve mediana de 1,400 ms. Esse valor inclui o carregamento de um executável específico; não mede isoladamente o overhead da biblioteca.
+Spawning and waiting for a fixture that exits immediately, with three pipes configured, took a median of 1.400 ms including the executable's startup. The shared machine had no CPU affinity or frequency control. The callback case with a 64 KiB buffer had a p95 of 85.114 ms.
 
-O ambiente é compartilhado, sem afinidade de CPU nem controle de frequência. Houve caudas longas: o p95 de callback com 64 KiB foi 85,114 ms. Os benchmarks finais foram feitos sem outra compilação iniciada por esta tarefa, mas isso não isola a máquina de outras cargas. Os números orientam escolhas e não estabelecem um ranking universal de buffers ou backends.
-
-## Benchmark de iostream
+## iostream benchmark
 
 ```sh
 ./build/cxxproc_iostream_bench ./build/cxxproc_test_child
 ```
 
-Para 4.096 registros, totalizando 105.386 bytes:
+The small-write workload processes 4,096 records totaling 105,386 bytes.
 
-| Caminho | Mediana |
+| Path | Median |
 |---|---:|
-| `write_all` de texto já formatado | 1,581 ms |
-| Vários `operator<<`, sem buffer | 20,460 ms |
-| Vários `operator<<`, buffer de 8 KiB | 1,605 ms |
+| `write_all()` with preformatted text | 1.581 ms |
+| Repeated `operator<<`, unbuffered | 20.460 ms |
+| Repeated `operator<<`, 8 KiB buffer | 1.605 ms |
 
-As duas versões com `operator<<` executam a mesma formatação dentro da região medida. O agrupamento das escritas reduziu a mediana por um fator de aproximadamente 12,7 nessa carga. A versão pré-formatada mede outra composição de trabalho: a preparação do texto fica fora do cronômetro.
+Both `operator<<` cases format inside the timed region. Buffering reduced the median by a factor of about 12.7 for this workload. Text preparation for the preformatted case happens before timing starts. Large-block results varied considerably. See [benchmark methodology](iostream-benchmark.md) and [raw results](iostream-benchmark.csv).
 
-As medições de blocos grandes variaram bastante. Elas não sustentam uma afirmação de que `iostream` seria intrinsecamente mais rápido que a API direta. Consulte `iostream-benchmark.csv` e `iostream-benchmark.md` para todos os intervalos e a metodologia.
+## Remaining validation
 
-## Próximos gates concretos
+1. Build and run the modular suite on native Windows with MSVC.
+2. Stress overlapped cancellation and check that the final stdin write is preserved when the endpoint is closed.
+3. Exercise Unicode paths, arguments, and environment values, including environment keys that differ in case.
+4. Extend `import std` and module-source packaging checks across toolchains.
+5. Validate the opt-in descendant-management contract on native Windows using applications that launch child processes.
 
-1. Build modular e execução desses mesmos testes em Windows real, com MSVC.
-2. Stress de cancelamento overlapped e de preservação de bytes ao fechar a ponta de stdin no Windows.
-3. Unicode em caminhos, argumentos e ambiente; chaves de env com diferença de caixa.
-4. Matriz real do módulo `std` e da distribuição de fontes de módulos.
-5. Se o consumidor precisar encerrar compiladores/servidores com descendentes: definir grupos/Job Objects antes de usar timeout como política de árvore.
+## MinGW and Wine
 
-## MinGW e Wine
-
-Em 16/12/2026, no NativeLab, os três testes passaram com Clang 23.1.2, MinGW-w64 x86-64, GNU ld, CMake 4.5.1 e Wine 9.0. O teste de importação usa `std` e `cxxproc` na mesma unidade. Os outros dois cobrem 28 cenários de processos e 8 de streams. A execução no Windows nativo continua pendente.
+On December 16, 2026, three tests passed in Native Lab with Clang 23.1.2, x86-64 MinGW-w64, GNU ld, CMake 4.5.1, and Wine 9.0. The import test uses `std` and `cxxproc` in one translation unit. The other tests cover 28 process scenarios and eight stream scenarios. Native Windows execution remains pending.
 
 ```sh
 cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -166,4 +153,4 @@ cmake --build build-mingw -j4
 ctest --test-dir build-mingw --output-on-failure
 ```
 
-Com LLD e link estático, `iostream_integration` falhou ao escrever em um pipe fechado, inclusive com `CXXPROC_IMPORT_STD=OFF`. O GNU ld emitiu avisos de seções duplicadas de RTTI de tamanhos diferentes, mas os testes passaram.
+With LLD and static linking, `iostream_integration` failed while writing to a closed pipe, including with `CXXPROC_IMPORT_STD=OFF`. GNU ld warned about duplicate RTTI sections of different sizes, and the tests passed with that linker.

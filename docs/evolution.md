@@ -1,11 +1,8 @@
-# Evolução do protótipo
+# Prototype evolution
 
-## E0 — Referência inicial
+## E0 — Baseline
 
-Medição do commit `b637e61` em Linux, Release, Clang 23.1.2,
-com `CXXPROC_IMPORT_STD=ON` e a interface local da libstdc++.
-Os quatro alvos do CTest passaram em 0,76 s. Esta rodada mediu
-somente Linux e reutilizou os benchmarks C++ existentes.
+The baseline used commit `b637e61`, Linux Release, Clang 23.1.2, `CXXPROC_IMPORT_STD=ON`, and the bundled libstdc++ interface. Four CTest targets passed in 0.76 s. This run reused the existing C++ benchmarks and measured Linux only.
 
 ```sh
 cmake -S . -B build-baseline -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -17,597 +14,192 @@ cd build-baseline
 ./cxxproc_iostream_bench ./cxxproc_test_child
 ```
 
-| Cenário | Amostras | Mediana (ms) | p95 (ms) |
+| Scenario | Samples | Median (ms) | p95 (ms) |
 |---|---:|---:|---:|
-| Spawn, espera e três pipes | 45 | 1,018 | 1,166 |
-| Callback, 32 MiB, buffer 4 KiB | 9 | 20,274 | 21,944 |
-| Callback, 32 MiB, buffer 64 KiB | 9 | 10,799 | 12,481 |
-| Callback, 32 MiB, buffer 256 KiB | 9 | 8,931 | 20,140 |
-| Captura, 32 MiB, buffer 4 KiB | 9 | 45,221 | 49,348 |
-| Captura, 32 MiB, buffer 64 KiB | 9 | 30,338 | 31,146 |
-| Captura, 32 MiB, buffer 256 KiB | 9 | 30,102 | 32,107 |
+| Spawn and wait with three pipes | 45 | 1.018 | 1.166 |
+| Callback, 32 MiB, 4 KiB buffer | 9 | 20.274 | 21.944 |
+| Callback, 32 MiB, 64 KiB buffer | 9 | 10.799 | 12.481 |
+| Callback, 32 MiB, 256 KiB buffer | 9 | 8.931 | 20.140 |
+| Capture, 32 MiB, 4 KiB buffer | 9 | 45.221 | 49.348 |
+| Capture, 32 MiB, 64 KiB buffer | 9 | 30.338 | 31.146 |
+| Capture, 32 MiB, 256 KiB buffer | 9 | 30.102 | 32.107 |
 
-No benchmark iostream, 16 MiB levaram 5,851 ms com escrita direta,
-6,311 ms via stream sem buffer e 5,886 ms via stream com buffer de
-8 KiB (medianas de cinco amostras). Para 105.386 bytes de registros,
-as medianas foram 1,003 ms com dados pré-formatados, 51,126 ms
-com inserções sem buffer e 1,455 ms com buffer de 8 KiB. Os tempos
-incluem spawn e espera. O executável iostream não calcula p95/p99.
+For 16 MiB, the iostream benchmark medians were 5.851 ms for direct writes, 6.311 ms for unbuffered stream writes, and 5.886 ms with an 8 KiB stream buffer. For 105,386 bytes of records, the medians were 1.003 ms for preformatted data, 51.126 ms for unbuffered insertions, and 1.455 ms with an 8 KiB buffer. Each median covers five samples including spawn and wait. The iostream benchmark does not calculate p95 or p99.
 
-## Contratos a preservar
+## Core contracts
 
-- O processo e cada endpoint têm um dono. Move assignment limpa
-  o recurso antes possuído. O processo encerra e recolhe o filho
-  direto na destruição e os endpoints transferidos sobrevivem com
-  seus novos donos.
-- Operações no mesmo objeto exigem exclusão externa, inclusive
-  movimento e destruição. Endpoints distintos permitem servir
-  canais em paralelo. O callback de captura roda no chamador e
-  deve retornar sem reentrar no processo.
-- `wait()` mantém stdin e os outputs como estão e preserva a posse
-  do filho em timeout ou cancelamento. `communicate()` envia,
-  fecha stdin, drena e recolhe, conserva a saída observada em
-  timeout ou cancelamento e ignora canais transferidos. Um prazo
-  separado limita a drenagem de pipes retidos por descendentes.
-- Uma leitura com buffer não vazio retorna zero em EOF. Leituras
-  e escritas podem progredir parcialmente. `write_all()` usa um
-  prazo único e `write_some()` permite contabilizar o progresso.
-  Saída inesperada do filho pode deixar dados disponíveis nos
-  outputs e produzir erro de pipe fechado na escrita.
-- Linux suprime o SIGPIPE da escrita sem mudar sua disposição
-  global nem descartar um sinal já pendente. File actions limitam
-  a herança de descritores. Windows usa uma lista de handles
-  herdáveis e aguarda a conclusão da operação overlapped antes
-  de liberar memória após cancelamento.
-- Detalhes e evidência histórica em [research.md](research.md),
-  [posix-notes.md](posix-notes.md), [windows-backend.md](windows-backend.md)
-  e [iostream.md](iostream.md).
+- Each process and endpoint has one owner. Move assignment cleans up the previously owned resource. Destruction terminates and reaps an owned child. Transferred endpoints live with their new owners.
+- Operations on one object require external synchronization, including move and destruction. Distinct endpoints can be serviced in parallel. Capture callbacks run on the calling thread and must return without reentering the process.
+- `wait()` leaves the pipe endpoints and child ownership intact on timeout or cancellation. `communicate()` sends input, closes stdin, drains owned output pipes, and reaps the child. It preserves observed output on timeout or cancellation. Descendants holding pipes open are subject to a separate drain deadline.
+- With a nonempty destination, a successful zero-byte read indicates EOF. Reads and writes can make partial progress. `write_all()` uses a single deadline, and `write_some()` exposes progress to the caller. An unexpected child exit can leave unread output and cause a subsequent write to fail.
+- Linux masks write-induced SIGPIPE on the writing thread and preserves a previously pending signal. Linux file actions and the Windows handle list restrict inheritance. Windows waits for overlapped I/O to finish after cancellation before releasing its storage.
 
-## Referências de API
+See the [research](research.md), [Linux backend](posix-notes.md), [Windows backend](windows-backend.md), and [iostream](iostream.md) notes for details.
 
-- Boost.Process v2 integra I/O e espera a executores Asio. Esse
-  modelo orienta o protótipo de integração com executores externos.
-  [Boost.Process v2](https://www.boost.org/doc/libs/latest/libs/process/doc/html/index.html)
-- Python oferece troca finita com `communicate()`. Em
-  `Popen.communicate()`, o chamador é responsável por terminar
-  o filho quando expira o prazo. Em cxxproc o pump controla essa
-  etapa e retorna a saída parcial.
-  [subprocess](https://docs.python.org/3/library/subprocess.html)
-- Rust permite transferir a posse dos streams com `Option::take()`.
-  A espera fecha stdin e o dono é responsável por recolher o filho.
-  cxxproc já define espera sem fechar stdin e destruição com limpeza.
-  [Rust Child](https://doc.rust-lang.org/std/process/struct.Child.html)
-- QProcess conecta stdout ao stdin de outro processo e oferece
-  integração com o event loop Qt. A conexão direta é a referência
-  para a composição sem intermediação de bytes no pai.
-  [QProcess](https://doc.qt.io/qt-6/qprocess.html)
+## API references
 
-## Plano incremental
+- Boost.Process v2 integrates I/O and process waits with Asio executors. [Boost.Process v2](https://www.boost.org/doc/libs/latest/libs/process/doc/html/index.html).
+- Python's `Popen.communicate()` provides a finite exchange. At timeout, Python leaves termination to the caller. cxxproc's pump terminates the child and returns partial output. [Python subprocess](https://docs.python.org/3/library/subprocess.html).
+- Rust exposes child stream ownership with `Option::take()` and closes stdin when waiting. cxxproc leaves stdin alone in `wait()` and cleans up owned processes at destruction. [Rust Child](https://doc.rust-lang.org/std/process/struct.Child.html).
+- QProcess connects one process's stdout to another's stdin and integrates with the Qt event loop. Direct connections informed the pipeline design. [QProcess](https://doc.qt.io/qt-6/qprocess.html).
 
-1. E1. Expor descritor/handle emprestado e transferir endpoints com
-   ownership explícito. Validar adoção de pipes, flags Linux e
-   precondições overlapped Windows. Manter o recolhimento no processo.
-2. E2. Implementar leitor opcional com buffer reutilizável, limite,
-   sufixo preservado, delimitador incremental e prazo por operação.
-   Medir antes de acrescentar um segundo escritor bufferizado.
-3. E3. Reutilizar a drenagem existente para shutdown cooperativo.
-   Verificar sinais Linux e limitações de grupos de console Windows.
-4. E4. Integrar grupos ao spawn com `POSIX_SPAWN_SETPGROUP` e Job
-   Objects. No Windows, associar o filho suspenso antes de retomá-lo.
-   Testar limpeza de descendentes e explicitar a duração segura do
-   identificador de grupo Linux.
-   [posix_spawn](https://man7.org/linux/man-pages/man3/posix_spawn.3.html)
-   [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
-5. E5. Compartilhar a resolução efetiva de executável com `which()`.
-6. E6/E7. Conectar estágios por pipes nativos, bombear apenas canais
-   observados pelo pai e limpar todo spawn parcial. Compartilhar o
-   suporte de redirecionamento com mapeamentos explícitos e testar
-   colisões e herança seletiva.
-7. E8–E10. Comparar epoll/pidfd e IOCP em protótipos opcionais,
-   pesquisar PTY/ConPTY e mensurar recursos nativos do filho e do
-   grupo. Medir escalabilidade antes de estabilizar interfaces.
-8. A cada etapa, ampliar os fixtures C++ e executar CTest. Usar
-   Native Lab para sanitizers, sockets/loopback e MinGW com Wine.
-   Validar integrações externas opcionais e ampliar os benchmarks
-   com medidas de comunicação em regime permanente.
+## Implementation sequence
 
-## E1 — Interoperabilidade nativa
+The plan started with explicit native ownership, a reusable buffered reader, and cooperative shutdown using the existing I/O pump. Next came opt-in descendant management and shared executable lookup. Pipelines and additional channels reused native redirection and required tests for partial launches, descriptor collisions, and selective inheritance. The final experiments covered epoll and IOCP approaches, PTY and ConPTY, and operating-system resource metrics. Each step used C++ fixtures and CTest, with Native Lab for sanitizer, socket, and MinGW-w64/Wine runs.
 
-`native_handle()` empresta o descritor Linux ou o `HANDLE` Win32
-(representado por `void*` na interface). O empréstimo termina quando
-o dono fecha, move, libera ou destrói o recurso. O descritor do
-processo no Linux é um pidfd, quando disponível, e fecha ao recolher
-o filho. No Windows o handle permanece disponível enquanto o objeto
-possui o recurso, inclusive após a espera. O processo mantém a
-responsabilidade de recolhimento durante toda sua vida.
+## E1 — Native interoperability
 
-`release()` de um endpoint transfere ao chamador a obrigação de
-fechar o recurso. `adopt()` consome o recurso inclusive em caso de
-erro. Use a ponta de leitura ou escrita correspondente, sem
-operações pendentes e sem uso concorrente por outro dono. No Linux,
-a adoção valida a direção de um pipe unidirecional e ativa
-`FD_CLOEXEC` e `O_NONBLOCK`. A última flag também afeta descritores
-duplicados que compartilham a mesma descrição de arquivo aberta.
-No Windows, a adoção desabilita a herança. O chamador deve fornecer
-um pipe em modo byte com `FILE_FLAG_OVERLAPPED` e a direção correta.
-EOF observado e o evento interno do adaptador não são transferidos
-junto com o handle.
+`native_handle()` borrows the Linux descriptor or Win32 `HANDLE`, represented as `void*` in the public interface. The borrow ends when the owning object closes, moves, releases, or destroys the resource. On Linux the process handle is a pidfd when available and closes when the child is reaped. On Windows the handle remains available while owned, including after a wait. The process object is responsible for collecting its child's status.
 
-A validação E1 no Native Lab passou com Clang e ASan/UBSan no
-Linux (4 alvos CTest) e com Clang, MinGW-w64 e Wine (3 alvos).
-O teste comum faz round-trip pelos endpoints liberados e adotados.
-O teste Linux também usa `write(2)` no descritor emprestado,
-verifica as flags e confirma fechamento após adoção rejeitada.
-A execução em Windows nativo ainda não foi validada.
+`release()` transfers responsibility for closing an endpoint. `adopt()` consumes the supplied resource even if validation fails. Supply the correct end of a unidirectional pipe, with exclusive ownership and no outstanding operations. On Linux adoption validates direction and sets `FD_CLOEXEC` and `O_NONBLOCK`. Duplicates sharing the same open file description also see the nonblocking flag. On Windows adoption disables inheritance and requires a byte-mode pipe opened with `FILE_FLAG_OVERLAPPED`. Cached EOF state and the adapter's internal event stay with the original wrapper.
 
-## E2 — Leitor bufferizado
+Native Lab passed four Linux Clang ASan/UBSan targets and three Clang MinGW-w64/Wine targets. The common test exchanges bytes through released and adopted endpoints. Linux also writes through a borrowed descriptor with `write(2)` and verifies descriptor flags and cleanup after rejected adoption.
 
-Vincule `cxxproc::buffered` e use `import cxxproc.buffered;`.
-`buffered_reader` recebe por movimento um `pipe_reader`. O tamanho
-de cada leitura nativa é configurável e o armazenamento é reutilizado.
-O módulo pode ser omitido com `CXXPROC_BUILD_BUFFERED=OFF`.
+## E2 — Buffered reader
 
-- `read_some(span)` copia para um buffer do chamador e retorna zero
-  em EOF ou se o destino estiver vazio.
-- `read_exactly(span)` retorna `true` após preencher o destino,
-  ou `false` em EOF antecipado. Nesse caso o destino permanece
-  intacto e `peek()` disponibiliza os bytes parciais.
-- `read_until(delimiter, max_bytes)` consome o delimitador e retorna
-  a carga anterior a ele. O limite inclui o delimitador, e uma
-  sequência sem delimitador até o limite retorna `message_size`.
-  Em EOF abaixo do limite, retorna a carga restante com
-  `delimiter_found=false`. `read_line` usa LF e preserva CR.
-- `read_all(max_bytes)` retorna a carga até EOF. Pode ler um byte
-  além do limite para detectar excesso e preserva esse byte
-  junto com o restante em caso de erro.
-- `available()`, `peek()` e `consume()` operam sobre bytes em memória.
-  `consume()` descarta até o tamanho disponível. Views retornadas
-  valem até a próxima operação de leitura, movimento ou destruição.
-  Delimitadores e destinos devem usar memória externa ao leitor.
+Link `cxxproc::buffered` and import `cxxproc.buffered`. A `buffered_reader` takes ownership of a `pipe_reader`, reuses its storage, and allows the native read size to be set. Disable the module with `CXXPROC_BUILD_BUFFERED=OFF`.
 
-Erros deixam os bytes já lidos disponíveis para inspeção, descarte
-ou nova tentativa. A busca incremental usa uma tabela de prefixos
-e atravessa fronteiras de leitura preservando bytes NUL. Cada
-operação usa um prazo para todas as leituras e aceita stop token.
-Comunicação em outros canais continua sob controle do consumidor.
-A escrita continua disponível via `write_all()` e via iostream
-quando há benefício em agregar pequenas inserções antes de flush.
+- `read_some(span)` copies into the destination and returns zero at EOF or for an empty destination.
+- `read_exactly(span)` returns `true` when the destination is full. Early EOF returns `false`, leaves the destination intact, and makes the partial bytes available through `peek()`.
+- `read_until(delimiter, max_bytes)` consumes the delimiter and returns the preceding payload. The limit includes the delimiter. Reaching that limit without finding the delimiter returns `message_size`. EOF below the limit returns the remaining payload with `delimiter_found=false`. `read_line()` uses LF and preserves CR.
+- `read_all(max_bytes)` reads through EOF. It may read one extra byte to detect overflow and preserves that byte with the rest if it returns an error.
+- `available()`, `peek()`, and `consume()` operate on buffered bytes. `consume()` discards at most what is available. Views last until the next read, move, or destruction. Delimiters and destination buffers must refer to storage outside the reader.
 
-A validação E2 passou em Linux Release com `import std` (5 alvos),
-no fallback com headers (4 alvos), com ASan/UBSan no Native Lab
-(5 alvos) e com MinGW-w64 e Wine no Native Lab (4 alvos).
+Errors preserve bytes already read for inspection, consumption, or retry. An incremental prefix-table search handles multibyte delimiters split across native reads and preserves NUL bytes. Each operation uses one deadline and accepts a stop token. The caller coordinates other channels and can write through `write_all()` or a buffered iostream adapter.
 
-## E3 — Encerramento cooperativo e forçado
+Five Linux Release targets with `import std`, four with headers, five Linux ASan/UBSan targets, and four MinGW-w64/Wine targets passed.
 
-`interrupt()`, `request_exit()` e `terminate()` enviam SIGINT,
-SIGTERM e SIGKILL ao filho direto no Linux. O backend usa pidfd
-quando disponível. [pidfd_send_signal(2)](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html)
+## E3 — Cooperative and forced shutdown
 
-No Windows, `terminate()` usa `TerminateProcess`. Para um filho
-ativo, as operações cooperativas retornam `operation_not_supported`.
-CTRL+BREAK requer um grupo criado com `CREATE_NEW_PROCESS_GROUP`
-que compartilhe o console do chamador e seu alcance inclui os
-descendentes do grupo que compartilham esse console. O contrato
-atual é dirigido ao filho e funciona também sem console.
-[GenerateConsoleCtrlEvent](https://learn.microsoft.com/en-us/windows/console/generateconsolectrlevent)
+On Linux, `interrupt()`, `request_exit()`, and `terminate()` send SIGINT, SIGTERM, and SIGKILL to the direct child or its opted-in group. The direct-child path uses pidfd when available. [pidfd_send_signal(2)](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
 
-`shutdown()` fecha stdin por padrão, espera `grace_period` e pede
-a saída cooperativa se o filho ainda estiver ativo. Depois aguarda
-mais `terminate_after`. A indisponibilidade da operação cooperativa
-permite que a política prossiga para essa segunda espera.
-Com `force=true`, o fim dessa espera solicita encerramento forçado
-e recolhe o status. Com `force=false` (padrão), a expiração retorna
-`timed_out` e mantém a posse do filho. A destruição posterior ainda
-segue o contrato RAII do processo.
+On Windows, `terminate()` uses `TerminateProcess` for a direct child. Cooperative operations on an active child return `operation_not_supported`. CTRL+BREAK requires a group created with `CREATE_NEW_PROCESS_GROUP` sharing the caller's console, and reaches members of that group sharing the console. The prototype's process API also supports console-free launches. [GenerateConsoleCtrlEvent](https://learn.microsoft.com/en-us/windows/console/generateconsolectrlevent).
 
-Durante as duas esperas, o pump drena stdout e stderr próprios,
-contabiliza os bytes e os descarta. Após a saída do filho, o prazo
-de drenagem já usado por `communicate()` limita a espera por EOF de
-pipes retidos por descendentes. Endpoints transferidos continuam
-sob responsabilidade do consumidor, que precisa fechar stdin ou
-drenar os outputs que tomou para permitir uma saída espontânea.
-EOF só é solicitado em stdin quando configurado e ainda em posse
-do processo. O tempo de limpeza do sistema pode exceder os prazos
-da política.
+By default, `shutdown()` closes owned stdin, waits up to `grace_period`, then requests cooperative exit if the child is still active. It waits up to `terminate_after` even if cooperative exit is unsupported. At the end of this second wait, `force=true` permits forced termination and reaping. With the default `force=false`, expiry returns `timed_out` and leaves the child owned. Subsequent destruction follows the regular ownership contract.
 
-A validação E3 passou em Linux Release com `import std` (5 alvos),
-com headers (4 alvos), com ASan/UBSan no Native Lab (5 alvos) e
-com MinGW-w64 e Wine no Native Lab (4 alvos). O teste de drenagem
-faz o filho escrever 1 MiB em cada saída antes de ler stdin.
+During both waits, the pump drains, counts, and discards owned stdout and stderr. It uses the same post-exit drain deadline as `communicate()`. Callers that took endpoints must supply EOF or drain those channels themselves. OS cleanup can outlast the configured deadlines.
 
-## E4 — Grupos e descendentes
+Five Linux Release targets with `import std`, four with headers, five Linux ASan/UBSan targets, and four MinGW-w64/Wine targets passed. The shutdown fixture sends 1 MiB to each output before reading stdin.
 
-Configure `.process_group = cxxproc::group::new_group` em `command`
-para criar um grupo privativo gerenciado pelo objeto `process`.
-Por padrão, o objeto gerencia apenas o filho direto. Um grupo
-é associado a um único spawn. A composição de vários filhos
-independentes pode manter um dono para cada grupo, sem expor
-um identificador de grupo que possa ser reutilizado pelo SO.
+## E4 — Process groups and descendants
 
-Em Linux, `POSIX_SPAWN_SETPGROUP` torna o filho líder antes do
-exec. As operações de sinalização abrangem o grupo. Na coleta
-do líder, `waitid(WNOWAIT)` observa a saída sem liberar seu PID.
-A biblioteca envia SIGKILL aos membros restantes antes de
-recolher o líder e nunca sinaliza o grupo atual do pai. A
-aplicação deve manter a coleta exclusiva do filho e manter o
-pai fora do grupo gerenciado. Processos que mudam de grupo ou
-sessão podem escapar. [posix_spawn(3)](https://man7.org/linux/man-pages/man3/posix_spawn.3.html)
-[waitid(2)](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+Set `.process_group = cxxproc::group::new_group` on `command` to associate a private group with one spawned child. By default the process owns the direct child only. Group identifiers remain private so callers cannot accidentally use an identifier after the OS recycles it.
 
-Em Windows, o backend cria um Job Object privativo com
-`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` e associa o filho suspenso
-antes de liberá-lo para execução. Se o job do pai impuser limites
-incompatíveis com o aninhamento, a falha de associação impede
-que o filho inicie. A biblioteca não solicita breakaway. A
-cobertura depende de como os descendentes são criados e das
-regras dos jobs ancestrais. Grupos de console são independentes
-de Job Objects. [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+Linux uses `POSIX_SPAWN_SETPGROUP` to make the child group leader before exec. Signal operations then address the group. `waitid(WNOWAIT)` observes the leader's exit without releasing its PID. The library sends SIGKILL to remaining members before reaping the leader and guards against signaling the parent's current group. The application must leave reaping to the owning process and keep the parent outside the managed group. Descendants can escape by changing groups or sessions. [posix_spawn(3)](https://man7.org/linux/man-pages/man3/posix_spawn.3.html), [waitid(2)](https://man7.org/linux/man-pages/man2/waitpid.2.html).
 
-A destruição e as ações forçadas de `communicate()` ou
-`shutdown()` encerram o grupo opt-in. Esperar com sucesso
-recolhe o líder e inicia a limpeza de membros remanescentes.
-O status retornado é do líder. Ele pode indicar sucesso mesmo
-quando o grupo ainda está terminando. A biblioteca não oferece
-uma espera independente por todo o grupo nem recolhe netos em
-Linux. Timeout ou cancelamento de `wait()` preserva a posse
-enquanto o líder estiver ativo, assim como timeout de shutdown
-sem autorização para forçar.
+Windows creates a private Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigns the suspended child, and resumes it only after successful assignment. Incompatible limits on an ancestor job can prevent launch. The library does not request breakaway, and coverage depends on how descendants are created and on ancestor job rules. Console groups are independent of jobs. [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects).
 
-A validação E4 passou em Linux Release com `import std` (5 alvos),
-com headers (4 alvos), com ASan/UBSan no Native Lab (5 alvos) e
-com MinGW-w64 e Wine no Native Lab (4 alvos). Os testes observaram
-EOF em um pipe herdado pelo descendente após saída espontânea do
-líder, destruição e shutdown forçado. Windows nativo permanece
-sem execução.
+Destruction and forced paths in `communicate()` or `shutdown()` terminate the opted-in group. A successful wait reaps the leader and initiates cleanup of remaining members. The returned status belongs to the leader and can indicate success while group members are still exiting. On Linux, the library reaps its direct child only. Timeout or cancellation of `wait()` preserves ownership while the leader is active, as does a shutdown timeout without permission to force termination.
 
-## E5 — Descoberta de executáveis
+Five Linux Release targets with `import std`, four with headers, five Linux ASan/UBSan targets, and four MinGW-w64/Wine targets passed. Tests observed EOF on pipes held by descendants after the leader exited, on destruction, and after forced shutdown.
 
-`cxxproc::which(program, options)` retorna o caminho localizado
-usando o mesmo resolvedor de `spawn()`. `which_options` aceita
-`cwd`, `env` e `search_path`. Entradas vazias de PATH usam o
-cwd efetivo. Caminhos explícitos e `search_path=false` dispensam
-a busca. Nesses casos `which()` ainda verifica o candidato,
-enquanto `spawn()` delega a abertura ao sistema operacional.
+## E5 — Executable discovery
 
-Linux verifica arquivo regular e permissão de execução efetiva
-com `faccessat`. Windows aplica o sufixo `.exe` quando necessário
-e verifica o acesso de execução com `CreateFileW`, sem expandir
-`PATHEXT`. A busca continua após um candidato inacessível e
-distingue esse caso de ausência quando nenhum candidato é aceito.
-O resultado é uma observação da busca. Trocas do arquivo,
-mudanças no ambiente ou na política de execução e a validação
-do formato pelo carregador podem alterar o resultado de um
-`spawn()` posterior.
-[faccessat(2)](https://man7.org/linux/man-pages/man2/access.2.html)
-[CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+`cxxproc::which(program, options)` uses the same resolver as `spawn()`. Options include `cwd`, `env`, and `search_path`. Empty PATH entries refer to the effective working directory. An explicit path or `search_path=false` bypasses search. For those direct paths, `which()` checks the candidate, while `spawn()` passes it to the operating system.
 
-A validação E5 passou em Linux Release com `import std` (5 alvos),
-com headers (4 alvos), com ASan/UBSan no Native Lab (5 alvos) e
-com MinGW-w64 e Wine no Native Lab (4 alvos). Os testes cobrem
-PATH vazio e removido, cwd, busca desabilitada, caminho explícito,
-sufixo Windows e candidatos ausentes ou sem acesso.
+Linux verifies that a candidate is a regular file and checks effective execute permission with `faccessat`. Windows applies the `.exe` suffix where needed and checks execute access with `CreateFileW`. Lookup continues after an inaccessible candidate and reports an access error if it finds no usable candidate. File replacement, environment changes, execution policy, and loader validation can affect a later launch. [faccessat(2)](https://man7.org/linux/man-pages/man2/access.2.html), [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew).
+
+Five Linux Release targets with `import std`, four with headers, five Linux ASan/UBSan targets, and four MinGW-w64/Wine targets passed. Cases cover unset and empty PATH, working directories, disabled search, explicit paths, Windows suffixes, and missing or inaccessible candidates.
 
 ## E6 — Pipelines
 
-Vincule `cxxproc::pipeline` e importe `cxxproc.pipeline`.
-A função `pipeline(span<pipeline_stage>, options)` executa a
-sequência explícita de comandos. Cada conexão usa um pipe nativo
-bloqueante, com stdout do produtor ligado diretamente ao stdin do
-consumidor. O pai fecha sua cópia de cada ponta assim que pode.
-A sequência explícita permite combinar comandos construídos em
-tempo de execução, sem acrescentar um operador de composição.
+Link `cxxproc::pipeline` and import `cxxproc.pipeline`. `pipeline(span<pipeline_stage>, options)` runs an ordered sequence of commands, including commands assembled at runtime. A blocking native pipe connects each producer's stdout directly to the next consumer's stdin. The parent closes its copies as soon as possible.
 
-A primeira entrada recebe `options.input`. O stdout final e o
-stderr de cada estágio podem ser capturados, sujeitos ao limite
-por stream. Para stderr, configure `capture_stderr=false` para
-drenar e descartar, ou use o redirecionamento de `command` para
-herdar, gravar em arquivo, mesclar ou descartar no sistema
-operacional. Um stderr mesclado no stdout intermediário segue
-pelo pipe até o próximo estágio. Redirecionamentos conflitantes
-com as conexões intermediárias retornam erro.
+The first stage receives `options.input`. Final stdout and each stage's stderr can be captured subject to their stream limits. Set a stage's `capture_stderr=false` to drain and discard, or use its command redirection to inherit, merge, write to a file, or route to the OS null device. Merging stderr into an intermediate stdout sends it to the next stage. Redirections that conflict with an intermediate connection are rejected.
 
-A implementação reaproveita um pump de `communicate()` por
-estágio, com a thread chamadora no último estágio e threads
-temporárias nos anteriores. Bytes intermediários seguem apenas
-pelo pipe. O prazo global começa antes do primeiro spawn e o
-prazo restante é passado aos pumps. Timeout e stop interrompem
-todos os estágios. Um spawn já em andamento pode terminar antes
-de o cancelamento ser observado. Falhas no lançamento fecham os
-pipes e recolhem processos já criados, retornando erro com o
-índice do estágio quando o erro vem de `spawn()`.
+The pipeline reuses one `communicate()` pump per stage. The caller runs the last pump and temporary threads run the others. Intermediate bytes stay in the native pipes. One global deadline starts before the first spawn, and each pump gets the remaining time. Timeout and cancellation stop every stage. A launch already in progress can finish before cancellation is observed. Launch failures close pipes and reap children already started. A spawn error carries the stage index.
 
-O resultado mantém um `completion` por estágio. A política
-normal usa o status do último, e `pipefail` seleciona o último
-estágio com falha. Falhas de transporte e timeout afetam o
-resultado global em ambas as políticas. Se um consumidor
-encerrar cedo, o produtor observa o comportamento nativo de
-pipe fechado (SIGPIPE/EPIPE no Linux ou falha de escrita no
-Windows). O produtor pode tratar a falha conforme seu contrato.
+The result contains one `completion` per stage. The default policy uses the final stage's status. `pipefail` selects the last failed stage. Transport errors and timeouts affect the overall result under either policy. An early consumer exit produces SIGPIPE/EPIPE on Linux or a pipe write error on Windows.
 
-O núcleo expõe `native_pipe::create()` e
-`redirect::from_native(handle)` para a conexão direta. A
-primeira API possui as duas pontas bloqueantes. A segunda
-empresta uma ponta até o spawn retornar. O backend duplica o
-recurso e posiciona apenas a cópia no canal do filho. O
-chamador mantém seu handle e deve fornecer uma ponta adequada
-à direção e ao modelo de I/O do programa filho. No Windows
-o handle duplicado entra na lista seletiva de herança.
+`native_pipe::create()` owns two blocking endpoints. `redirect::from_native(handle)` borrows an endpoint until spawn returns. The backend duplicates the resource and attaches the copy to the child. Supply an endpoint matching the direction and I/O mode expected by the child. On Windows the duplicate enters the selective inheritance list.
 
-A suíte passou em Linux Release (6 alvos), Linux com headers
-(5 alvos), Linux com ASan/UBSan (6 alvos) e com MinGW-w64 e Wine
-(5 alvos). O teste reforçado também passou nas quatro
-configurações, comparando todos os bytes após três estágios.
+Six Linux Release targets, five Linux header targets, six Linux ASan/UBSan targets, and five MinGW-w64/Wine targets passed. All four configurations passed the test that compares every byte after three stages.
 
-## E7 — Canais adicionais
+## E7 — Additional channels
 
-No Linux, `command::extra_descriptors` contém pares
-`{source, target}`, com destinos únicos a partir de 3. A
-biblioteca duplica as fontes antes de aplicar qualquer troca,
-portanto ciclos e múltiplos destinos para a mesma fonte são
-válidos. As ações de spawn fecham os intervalos entre destinos
-e aplicam `closefrom` após o último, sem depender de uma
-fotografia da tabela de descritores do pai. Destinos baixos
-evitam percorrer grandes intervalos de descritores. O sistema
-precisa conseguir alocar descritores de preparação acima do
-maior destino solicitado.
+On Linux, set `command::extra_descriptors` to `{source, target}` pairs with unique targets at or above 3. Sources are duplicated before any target is assigned, so cycles and duplicate sources are supported. Spawn file actions close the gaps between targets and call `closefrom` after the last one. Low target numbers reduce the size of these ranges. The OS must be able to allocate staging descriptors above the highest target.
 
-No Windows, `command::extra_handles` recebe itens
-`{source, variable}`. A biblioteca duplica cada fonte e inclui
-somente as cópias autorizadas na lista de herança. O filho
-obtém o valor decimal do `HANDLE` pela variável indicada.
-Os nomes em UTF-8 são tratados sem distinção de caixa.
-`PATH` e colisões com nomes existentes ou com outras
-entradas são rejeitados. Decodifique o valor como `uintptr_t`
-antes de converter para `HANDLE`. O valor representa um recurso
-Win32. Um consumidor que precise de um descritor CRT deve
-criá-lo no próprio filho e observar a transferência de
-propriedade da API CRT. A biblioteca conserva as flags das
-fontes no pai.
-[PROC_THREAD_ATTRIBUTE_HANDLE_LIST](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
+On Windows, set `command::extra_handles` to `{source, variable}` pairs. Only authorized duplicates enter the inheritance list. The child reads the decimal value from the named environment variable, parses it as `uintptr_t`, then converts it to `HANDLE`. UTF-8 variable names are compared case-insensitively. `PATH` and collisions with existing keys or other entries are rejected. A child that needs a CRT file descriptor must create it locally and follow the CRT's ownership rules. The parent retains the original handles and flags. [PROC_THREAD_ATTRIBUTE_HANDLE_LIST](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute).
 
-Nos dois backends, mantenha as fontes vivas até `spawn()`
-retornar e feche as pontas que só o filho usará depois da
-criação. `communicate()` atende os streams padrão próprios.
-O consumidor coordena o protocolo e as operações nos canais
-extras. No Linux, um socket fornecido pelo consumidor pode
-servir aos dois sentidos usando um único descritor, como nos
-testes com `socketpair` e TCP loopback. Para semântica de pipe
-nos dois sistemas, use duas instâncias de `native_pipe`, uma
-por direção.
-[socketpair(2)](https://man7.org/linux/man-pages/man2/socketpair.2.html)
+Keep sources alive until spawn returns, then close the parent copies of endpoints used only by the child. `communicate()` services owned standard streams. The caller coordinates extra channels and their protocol. A Linux socket can provide both directions using a single descriptor, as verified with `socketpair` and TCP loopback. Use two `native_pipe` objects for separate directions on both platforms. [socketpair(2)](https://man7.org/linux/man-pages/man2/socketpair.2.html).
 
-No Native Lab passaram os sete alvos Linux com ASan/UBSan e
-os seis com headers, incluindo loopback TCP. Passaram também
-os cinco alvos MinGW-w64 e Wine. A execução Linux Release
-no sandbox local passou em seis alvos e registrou o teste
-de loopback como omitido por restrição de socket.
+Native Lab passed seven Linux ASan/UBSan targets and six Linux header targets, including TCP loopback, and five MinGW-w64/Wine targets. Local Linux Release passed six targets and skipped loopback due to sandbox socket restrictions.
 
-## E8 — Reactor Linux experimental
+## E8 — Experimental Linux reactor
 
-Vincule `cxxproc::async` e importe `cxxproc.async` no Linux.
-O módulo é controlado por `CXXPROC_BUILD_ASYNC`. Um único
-`async_loop` atende vários filhos e endpoints por epoll na
-thread do chamador. `async_read_some`, `async_write_some` e
-`async_wait` recebem callbacks de conclusão. `run_one()`
-espera e despacha um callback. Um loop externo pode observar
-o descritor epoll emprestado e agendar `next_deadline()`.
-Em cada ativação, deve chamar `poll_one()` até retornar
-`false`. [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)
+Link `cxxproc::async` and import `cxxproc.async` on Linux. The module is controlled by `CXXPROC_BUILD_ASYNC`. One `async_loop` services multiple children and endpoints with epoll on the calling thread. `async_read_some`, `async_write_some`, and `async_wait` take completion callbacks. `run_one()` waits and dispatches one callback. An external event loop can watch the borrowed epoll descriptor, schedule a wakeup for `next_deadline()`, and call `poll_one()` until it returns `false` on each wakeup. [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html).
 
-O reactor usa prazos absolutos de `steady_clock` e acorda por
-eventfd quando um stop token é acionado em outra thread.
-Cancelamento e prazo encerram a operação, deixando o processo
-sob posse do consumidor. O consumidor mantém vivos buffers,
-endpoints e processos enquanto emprestados, dirige o reactor
-de uma thread por vez e evita mover ou fechar os objetos
-durante a operação. Pode agendar novas operações em callbacks.
-A destruição do loop desregistra operações pendentes e descarta
-os callbacks. Cada escrita entrega o progresso obtido e cabe
-ao consumidor reagendar o restante, o que mantém backpressure
-sem fila interna de payloads.
+The reactor uses absolute `steady_clock` deadlines and wakes via eventfd when another thread requests stop. Deadline expiry and cancellation end the operation and leave the process owned by the caller. Keep borrowed buffers, endpoints, and processes alive and stationary until the operation completes. Drive the reactor from one thread at a time. Callbacks may schedule new operations. Destruction unregisters pending operations and drops their callbacks. Each write reports progress so the caller can resubmit the remainder under backpressure.
 
-A espera de processo usa pidfd e `try_wait()`. Quando o backend
-não possui pidfd, inclusive após recolher o filho, o reactor
-retorna `operation_not_supported` para essa espera. O núcleo
-continua oferecendo seu fallback síncrono.
-[pidfd_open(2)](https://man7.org/linux/man-pages/man2/pidfd_open.2.html)
+Process waits use pidfd and `try_wait()`. If the backend has no pidfd, including after the child is reaped, the async wait reports `operation_not_supported`. The synchronous backend retains its fallback. [pidfd_open(2)](https://man7.org/linux/man-pages/man2/pidfd_open.2.html).
 
-### Alternativas avaliadas
+### Alternatives evaluated
 
-- Um adaptador de corrotinas pode usar a conclusão para retomar
-  um `coroutine_handle`. A API precisa definir a propriedade da
-  frame, a remoção do registro se a corrotina for destruída e
-  qual executor retoma a continuação. Os callbacks permitem
-  experimentar scheduling externo sem comprometer esses contratos
-  agora.
-- Com Asio, um consumidor pode associar descritores POSIX
-  duplicados ou transferidos em E1 a seu `io_context`.
-  A aplicação deve manter uma única estratégia de leitura e
-  o cxxproc continua responsável por recolher o filho.
-  [Boost.Asio stream descriptors](https://www.boost.org/doc/libs/latest/doc/html/boost_asio/overview/posix/stream_descriptor.html)
-- Windows já cria endpoints overlapped. IOCP é uma alternativa
-  de escala para os pipes. Um protótipo Windows requer manter
-  cada buffer e OVERLAPPED vivo até retirar sua conclusão da
-  fila, inclusive após `CancelIoEx`. A notificação de saída do
-  processo pode usar uma espera do thread pool que encaminha
-  um pacote para a mesma fila. Associar handles do núcleo a
-  outro dispatcher sem coordenar as conclusões misturaria
-  domínios de execução. O módulo experimental atual só é
-  construído no Linux.
-  [Microsoft Learn sobre IOCP](https://learn.microsoft.com/en-us/windows/win32/fileio/i-o-completion-ports)
+- A coroutine adapter could resume a `coroutine_handle` on completion. It would need rules for frame ownership, unregistration when the frame is destroyed, and executor selection. Completion callbacks allow external scheduling experiments now.
+- Asio consumers can register duplicated or transferred POSIX descriptors with their `io_context`. Keep one reader per pipe and let cxxproc reap the child. [Boost.Asio stream descriptors](https://www.boost.org/doc/libs/latest/doc/html/boost_asio/overview/posix/stream_descriptor.html).
+- Windows overlapped endpoints could use IOCP. Each buffer and `OVERLAPPED` would have to survive until completion is dequeued, including after `CancelIoEx`. A thread-pool wait could post process-exit events to the same port. Integration would need to coordinate that dispatcher with the core's existing completions. [I/O completion ports](https://learn.microsoft.com/en-us/windows/win32/fileio/i-o-completion-ports).
 
-### Primeira comparação
+### Initial benchmark
 
 ```sh
 cmake --build build --target cxxproc_async_bench cxxproc_test_child
 ./build/cxxproc_async_bench ./build/cxxproc_test_child 21
 ```
 
-Linux Release com Clang 23.1.2 e `import std`. Cada filho
-produz 64 KiB em cada saída. O tempo começa depois dos spawns
-e inclui preparação, drenagem e coleta. A comparação usa um
-reactor em uma thread ou um `communicate()` em uma thread por
-filho, ambos com buffers de 16 KiB. Cada caso tem um aquecimento
-e 21 amostras. Com essa quantidade, o p99 é a maior amostra.
+Linux Release used Clang 23.1.2 and `import std`. Each child emits 64 KiB on each output. Timing starts after spawn and includes setup, draining, and reaping. The comparison uses a reactor on one thread or one `communicate()` thread per child, both with 16 KiB buffers. Each case uses one warmup and 21 samples. The p99 is the maximum at that sample count.
 
-| Método | Filhos | Mediana (ms) | p95 (ms) | p99 (ms) |
+| Method | Children | Median (ms) | p95 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|
-| epoll | 1 | 0,996 | 1,075 | 1,087 |
-| threads | 1 | 1,008 | 1,108 | 1,142 |
-| epoll | 8 | 0,988 | 1,109 | 1,183 |
-| threads | 8 | 1,041 | 1,124 | 1,139 |
-| epoll | 32 | 2,539 | 2,882 | 2,927 |
-| threads | 32 | 1,105 | 1,262 | 1,283 |
+| epoll | 1 | 0.996 | 1.075 | 1.087 |
+| threads | 1 | 1.008 | 1.108 | 1.142 |
+| epoll | 8 | 0.988 | 1.109 | 1.183 |
+| threads | 8 | 1.041 | 1.124 | 1.139 |
+| epoll | 32 | 2.539 | 2.882 | 2.927 |
+| threads | 32 | 1.105 | 1.262 | 1.283 |
 
-A rodada de 32 filhos favoreceu a drenagem em paralelo nas
-condições medidas. O reactor protótipo executa uma conclusão
-por chamada e registra novamente o descritor para cada leitura.
-O benchmark inclui esse custo, além de arbitragem do SO,
-e ainda não mede o consumo de CPU e memória.
+At 32 children, parallel draining was faster in this run. The prototype dispatches one completion per call and registers the descriptor again for each read. The benchmark includes those costs and OS scheduling. CPU and memory were outside the scope of this measurement.
 
-O CTest passou no Native Lab com ASan/UBSan (8 alvos)
-e com headers (7). O Linux Release local passou nos sete
-alvos executados e omitiu o teste TCP por restrição de socket.
-O build MinGW-w64 e Wine executou os cinco alvos portáveis.
+Native Lab passed eight Linux ASan/UBSan targets and seven with headers. Local Linux Release passed seven targets and skipped the TCP test because of socket restrictions. Five portable targets ran with MinGW-w64 and Wine.
 
-## E9 — Terminais interativos experimentais
+## E9 — Experimental interactive terminals
 
-Vincule `cxxproc::pty` e importe `cxxproc.pty`. Use
-`spawn_pty(command, {.columns = 120, .rows = 40})` para
-criar um `terminal` move-only. Ele oferece `read_some()`,
-`write_all()`, `resize()`, `wait()` e `terminate()`.
-Os três streams padrão pertencem ao terminal. O módulo usa
-o mesmo spawn do núcleo para resolver o executável, preparar o
-ambiente e aplicar regras de herança. Redirecionamentos
-explícitos de stdio são rejeitados nessa modalidade.
+Link `cxxproc::pty` and import `cxxproc.pty`. `spawn_pty(command, {.columns = 120, .rows = 40})` creates a move-only `terminal` with `read_some()`, `write_all()`, `resize()`, `wait()`, and `terminate()`. The terminal owns all three standard streams and rejects explicit stdio redirections. Launch reuses the core's executable, environment, and inheritance handling.
 
-No Linux, o filho começa em nova sessão. A abertura da ponta
-escrava pelas file actions atribui o terminal de controle antes
-do exec. A configuração padrão mantém a disciplina de linha
-do terminal, inclusive eco e sinais como SIGINT produzido
-pelo caractere de interrupção. Com `raw=true`, o host configura
-o terminal inicialmente com `cfmakeraw`. O controle posterior
-continua com o programa dentro do terminal. `resize()` aplica
-`TIOCSWINSZ`, que permite ao kernel notificar o grupo de frente
-com SIGWINCH. Após o fechamento da última ponta escrava,
-`EIO` de leitura no mestre é traduzido para EOF.
-[pty(7)](https://man7.org/linux/man-pages/man7/pty.7.html)
+On Linux, the child starts in a new session and opening the slave PTY through spawn file actions assigns its controlling terminal before exec. The default line discipline includes echo and signals such as SIGINT from the interrupt character. `raw=true` applies `cfmakeraw` initially. The child can set its own modes afterward. `resize()` uses `TIOCSWINSZ`, allowing the kernel to send SIGWINCH to the foreground group. A master read returning `EIO` after the last slave closes is translated to EOF. [pty(7)](https://man7.org/linux/man-pages/man7/pty.7.html).
 
-No Windows, o módulo carrega ConPTY quando o SO disponibiliza
-a API. A criação liga dois pipes com pontas síncronas para o
-ConPTY e pontas overlapped para o host. O filho é associado
-pelo atributo de pseudoconsole em STARTUPINFOEX. O módulo usa
-`ResizePseudoConsole` para redimensionar. A configuração
-inicial `raw=true` retorna `operation_not_supported`; a
-aplicação console configura seus próprios modos.
-[Criação de uma sessão ConPTY](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)
+On Windows, the module loads ConPTY if the OS exposes it. Two pipes provide synchronous ends for ConPTY and overlapped ends for the host. A pseudoconsole attribute in STARTUPINFOEX attaches the child. `ResizePseudoConsole` handles resize. `raw=true` returns `operation_not_supported`. The console application manages its own modes. [Creating a pseudoconsole session](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session).
 
-O conteúdo do terminal pode incluir eco, conversão de fim de
-linha, UTF-8 e sequências VT. O consumidor interpreta essas
-sequências e precisa atender saída enquanto envia entrada
-volumosa. `wait()` espera o filho sem drenar e, no Windows,
-o objeto ConPTY fica aberto até a destruição do terminal.
-Para consumo de saída no Windows, use prazos explícitos e
-uma condição de término do próprio protocolo. Na destruição,
-o host fecha suas pontas de I/O antes de fechar o ConPTY,
-pois versões anteriores ao Windows 11 24H2 podem bloquear
-se a saída ficar aberta sem drenagem.
-[ClosePseudoConsole](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole)
+Terminal output can include echo, translated line endings, UTF-8, and VT sequences. The consumer interprets the bytes and services output during large writes. `wait()` waits for the child without draining. On Windows, the pseudoconsole stays open until terminal destruction, so use deadlines and a protocol-level completion condition when reading. The host closes its I/O ends first on destruction because versions before Windows 11 24H2 can block during pseudoconsole close if output remains open and undrained. [ClosePseudoConsole](https://learn.microsoft.com/en-us/windows/console/closepseudoconsole).
 
-O teste Linux confirmou terminal de controle, dimensões iniciais
-e após resize, SIGINT via Ctrl+C, modo raw e EOF após saída.
-Passaram os nove alvos Linux com ASan/UBSan e os oito com
-headers no Native Lab. No Linux Release local passaram os
-oito alvos executados, com loopback omitido pelo sandbox.
+Linux tests verified a controlling terminal, initial dimensions and resize, Ctrl+C delivering SIGINT, raw mode, and EOF. Native Lab passed nine Linux ASan/UBSan targets and eight with headers. Local Linux Release passed eight targets and skipped loopback due to sandbox restrictions.
 
-O MinGW-w64 compilou o backend ConPTY e os cinco alvos sem
-terminal passaram no Wine. O teste ConPTY iniciou o filho,
-mas o Wine 9.0 deixou o stdio fora da pseudoconsole. A consulta
-do fixture ao console falhou, inclusive com servidor X virtual.
-O teste registra essa condição específica como omitida no Wine.
-O comportamento de ConPTY em Windows nativo segue sem validação.
-[Wine bug 58967](https://list.winehq.org/hyperkitty/list/wine-bugs%40list.winehq.org/thread/GZFPUCWW2VYIUH7BSBZT7BJ47H6RM7SW/)
+MinGW-w64 compiled ConPTY, and the five non-terminal targets passed on Wine. Wine 9.0 launched the child with stdio outside the pseudoconsole. The fixture's console query failed even with a virtual X server. The test records this specific Wine condition as skipped. Native Windows ConPTY remains unverified. [Wine bug 58967](https://list.winehq.org/hyperkitty/list/wine-bugs%40list.winehq.org/thread/GZFPUCWW2VYIUH7BSBZT7BJ47H6RM7SW/).
 
-## E10 — Recursos e observabilidade
+## E10 — Resource usage and observability
 
-Configure `command{.collect_usage = true}` para obter uma
-amostra na coleta do filho. A mesma amostra fica disponível
-em `process::usage()` e em `completion::usage`, inclusive em
-`run()`, `communicate()` e `shutdown()`. Antes de observar
-a saída, ou com a opção desativada, a amostra está ausente.
-Cada métrica indisponível fica vazia. O tempo decorrido usa
-`steady_clock` entre a chamada de criação do SO e a observação
-da saída. Inclui o custo da criação e pode incluir tempo em
-que o filho já terminou antes de o consumidor chamá-la.
+Set `command{.collect_usage = true}` to collect a sample when the child exits and is reaped. It is available through `process::usage()` and `completion::usage`, including results from `run()`, `communicate()`, and `shutdown()`. The sample is absent before exit is observed or when disabled. Unavailable metrics are empty. Elapsed time uses `steady_clock` from the OS creation call to observed exit. This includes creation and can include time after the child has already exited.
 
-No Linux, `wait4()` recolhe o filho e retorna CPU de usuário
-e kernel, pico de RSS em KiB convertido para bytes e
-operações de entrada e saída em bloco. O kernel pode agregar
-contabilidade dos descendentes que o próprio filho recolheu.
-Essa amostra não representa o total de um process group.
-Os contadores em bloco não medem bytes nem todo I/O de pipe.
-[wait4(2)](https://man7.org/linux/man-pages/man2/wait4.2.html)
-[getrusage(2)](https://man7.org/linux/man-pages/man2/getrusage.2.html)
+Linux `wait4()` returns user and kernel CPU time, peak RSS converted from KiB to bytes, and block input and output operation counts. The kernel can include usage from descendants reaped by the child. The sample describes the child rather than the process group. Block I/O counts are operations and omit some I/O, including pipe traffic. [wait4(2)](https://man7.org/linux/man-pages/man2/wait4.2.html), [getrusage(2)](https://man7.org/linux/man-pages/man2/getrusage.2.html).
 
-No Windows, as consultas ao handle do líder são
-`GetProcessTimes`, `K32GetProcessMemoryInfo` e
-`GetProcessIoCounters`. O pico é o working set retornado pelo
-SO e pode ficar vazio após a saída. Para um Job Object, a
-biblioteca tenta capturar CPU e I/O agregados imediatamente
-antes de fechar o job e informa quantos membros estavam
-ativos. Essa amostra inclui membros que já saíram e pode
-ficar aquém dos totais produzidos durante a limpeza final.
-Os campos de I/O do Windows e Linux têm fontes diferentes.
-[GetProcessMemoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo)
-[Contabilidade de Job Objects](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_and_io_accounting_information)
+Windows queries the leader with `GetProcessTimes`, `K32GetProcessMemoryInfo`, and `GetProcessIoCounters`. Peak working set may be unavailable after exit. For a Job Object, the library tries to capture aggregate CPU and I/O immediately before closing the job and records its active member count. The aggregate includes exited members and can omit usage during final cleanup. Linux and Windows I/O fields come from different OS counters. [GetProcessMemoryInfo](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo), [Job Object accounting](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_and_io_accounting_information).
 
-### Prioridade, afinidade e limites pesquisados
+### Priority, affinity, and limits
 
-| Recurso | Linux | Windows |
+| Resource | Linux | Windows |
 |---|---|---|
-| Prioridade | `setpriority`, com semântica de nice e permissões do SO | Classe de prioridade no spawn ou `SetPriorityClass` |
-| Afinidade de CPU | `sched_setaffinity` opera por thread, com restrições de cpuset | `SetProcessAffinityMask` ou APIs de grupos de processadores |
-| Memória | `RLIMIT_AS` limita espaço de endereçamento; `memory.max` atende cgroups delegados | Limites de memória por processo ou job controlam memória comprometida |
-| Tempo de CPU | `RLIMIT_CPU` impõe um orçamento por processo; `cpu.max` limita taxa de CPU de um cgroup | Limites de tempo de usuário por processo ou job e controle separado de taxa |
-| Quantidade de processos | `RLIMIT_NPROC` conta tarefas pelo UID real; `pids.max` limita tarefas no cgroup | `ActiveProcessLimit` no job restringe processos ativos |
+| Priority | `setpriority` with nice semantics and OS permissions | Priority class at spawn or `SetPriorityClass` |
+| CPU affinity | `sched_setaffinity` is per thread and subject to cpuset restrictions | `SetProcessAffinityMask` or processor group APIs |
+| Memory | `RLIMIT_AS` bounds address space, and `memory.max` bounds memory in a delegated cgroup | Per-process or per-job committed memory limits |
+| CPU time | `RLIMIT_CPU` sets a per-process budget, and `cpu.max` bounds a cgroup's CPU rate | Per-process or per-job user time limits and separate rate control |
+| Process count | `RLIMIT_NPROC` counts tasks by real UID, and `pids.max` limits tasks in a cgroup | A job's `ActiveProcessLimit` caps active processes |
 
-As opções de prioridade e afinidade afetam políticas distintas
-por plataforma. Alterações depois do spawn Linux permitem uma
-janela em que o filho já executa. Para aplicar limites antes do
-trabalho do filho, seria necessário definir um mecanismo de
-lançamento com configuração anterior ao exec ou integração
-com um cgroup delegado. O backend Linux atual usa
-`posix_spawn`. No Windows, a criação suspensa e a associação
-ao job já permitem uma configuração anterior a `ResumeThread`,
-sujeita a direitos e limites herdados. Esses controles
-permanecem pesquisa de API. A implementação de métricas não
-muda a política de recursos nem cria threads de amostragem.
-[setpriority(2)](https://man7.org/linux/man-pages/man2/setpriority.2.html)
-[sched_setaffinity(2)](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)
-[getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
-[cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
-[SetPriorityClass](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass)
-[SetProcessAffinityMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setprocessaffinitymask)
-[Limites básicos do job](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)
-[Limites estendidos do job](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information)
+Resource controls remain design research. A post-spawn Linux change allows the child to run before a limit takes effect. Applying limits earlier would require a pre-exec launch mechanism or delegated cgroup integration. Windows suspended creation can apply job limits before `ResumeThread`, subject to inherited restrictions and permissions. The implemented metrics use exit-time queries without sampling threads. [setpriority(2)](https://man7.org/linux/man-pages/man2/setpriority.2.html), [sched_setaffinity(2)](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html), [getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html), [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html), [SetPriorityClass](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass), [SetProcessAffinityMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setprocessaffinitymask), [Job Object basic limits](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information), [Job Object extended limits](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information).
 
-Os testes E10 confirmaram opt-in, CPU e RSS no Linux,
-preservação da amostra após esperas repetidas e separação de
-líder e Job Object. A consulta combinada do job não produziu
-a amostra no Wine 9.0. O fallback de contabilidade básica
-permitiu observar o descendente ainda ativo e mantém os campos
-de I/O do grupo vazios. Passaram nove alvos no Native Lab com
-ASan/UBSan, oito com headers e cinco com MinGW-w64 e Wine.
-O ConPTY permaneceu omitido no Wine pelo motivo de E9.
+Tests verified opt-in collection, CPU and RSS on Linux, stability across repeated waits, and separate leader and job accounting. Wine 9.0 did not provide combined job accounting. The basic accounting fallback observed a still-active descendant and left group I/O metrics empty. Native Lab passed nine Linux ASan/UBSan targets, eight with headers, and five with MinGW-w64 and Wine. The ConPTY skip is described in E9.
 
-## Integrações externas opcionais
+## Optional external integrations
 
-Em um build Linux nativo, ative `CXXPROC_BUILD_EXTERNAL_TESTS`.
-O CMake detecta as ferramentas instaladas, registra apenas os
-casos disponíveis e usa o rótulo CTest `external`. A suíte pode
-ser configurada com `CXXPROC_BUILD_TESTS=OFF` e exige o módulo
-bufferizado. Os casos de pipeline e terminal também exigem seus
-respectivos módulos.
+Enable `CXXPROC_BUILD_EXTERNAL_TESTS` in a native Linux build. CMake detects installed tools, registers the available cases with the CTest label `external`, and requires the buffered module. Pipeline and PTY cases require their respective modules. The suite can be built with `CXXPROC_BUILD_TESTS=OFF`.
 
 ```sh
 cmake -S . -B build -DCXXPROC_BUILD_EXTERNAL_TESTS=ON
@@ -615,140 +207,72 @@ cmake --build build --target cxxproc_external_tools
 ctest --test-dir build -L external --output-on-failure
 ```
 
-| Ferramenta | Verificação |
+| Tool | Check |
 |---|---|
-| Git | `cat-file --batch-command` responde a `info` e `contents` na mesma sessão. O blob temporário contém NUL. |
-| Neovim | `--embed --headless` responde a duas consultas `nvim_eval` sem plugins, usando quadros MessagePack fixos do teste. |
-| LLVM | O teste consulta o endereço de uma função com `nm` e valida duas respostas do mesmo `llvm-symbolizer`. |
-| `cat` e `cmp` | Um pipeline nativo compara todos os bytes de um arquivo que contém os 256 valores possíveis. |
-| Shell interativo | `sh -i` recebe uma linha de comando pelo PTY, emite uma resposta distinta do eco e encerra após `exit`. |
+| Git | `cat-file --batch-command` handles `info` and `contents` in one session for a temporary blob containing NUL. |
+| Neovim | `--embed --headless` responds to two `nvim_eval` calls using fixed MessagePack test frames, with plugins disabled. |
+| LLVM | `nm` looks up a function address. Two lookups are validated against the same `llvm-symbolizer` child. |
+| `cat` and `cmp` | A native pipeline compares a file containing all 256 byte values. |
+| Interactive shell | `sh -i` receives a command through the PTY, emits a response distinguishable from the terminal echo, and exits on `exit`. |
 
-Os testes executam as ferramentas diretamente. O shell aparece
-somente como programa explícito do teste de terminal. Nenhuma
-implementação dos protocolos externos faz parte da biblioteca.
-[Git cat-file](https://git-scm.com/docs/git-cat-file)
-[API do Neovim](https://neovim.io/doc/user/api.html)
-[llvm-symbolizer](https://llvm.org/docs/CommandGuide/llvm-symbolizer.html)
+The tests launch each tool directly. The terminal test explicitly selects a shell as its child executable. Protocol fixtures live in `tests/external_tools.cpp`. [Git cat-file](https://git-scm.com/docs/git-cat-file), [Neovim API](https://neovim.io/doc/user/api.html), [llvm-symbolizer](https://llvm.org/docs/CommandGuide/llvm-symbolizer.html).
 
-Os cinco casos externos passaram no Linux Release, com
-ASan/UBSan e com headers no Native Lab. A matriz do Native Lab
-somou 14 alvos com sanitizers e 13 com headers, incluindo os
-testes fundamentais. O build Linux independente também executou
-os cinco casos com `CXXPROC_BUILD_TESTS=OFF`.
+All five external cases passed on Linux Release and in Native Lab under ASan/UBSan and with headers. Including the core suite, Native Lab passed 14 sanitizer targets and 13 header targets. A standalone Linux build also ran all five with `CXXPROC_BUILD_TESTS=OFF`.
 
-## Benchmarks de transporte completos
+## Transport benchmarks
 
 ```sh
 cmake --build build --target cxxproc_transport_bench cxxproc_test_child
 ./build/cxxproc_transport_bench ./build/cxxproc_test_child 21
 ```
 
-O executável C++ mede 16 B, 64 B, 256 B, 1 KiB, 4 KiB, 64 KiB,
-1 MiB e 16 MiB. A rodada observada em Linux Release usou Clang
-23.1.2, `import std`, um aquecimento por cenário e 21 amostras
-por série. Os [dados CSV](benchmark-transport-linux.csv) contêm
-92 séries. Os percentis usam o método de posto mais próximo
-(`ceil(n * p)`). Com 21 amostras, o p99 é o máximo observado.
+The C++ benchmark covers 16 B, 64 B, 256 B, 1 KiB, 4 KiB, 64 KiB, 1 MiB, and 16 MiB. The recorded Linux Release run used Clang 23.1.2 with `import std`, one warmup per scenario, and 21 samples per series. The [CSV](benchmark-transport-linux.csv) contains 92 series. Percentiles use nearest rank (`ceil(n * p)`), so p99 is the observed maximum.
 
-- Spawn mede a chamada de criação separadamente de EOF e coleta.
-  O encerramento forçado começa após o filho sinalizar prontidão.
-  Cancelamento mede o intervalo de `request_stop()` até o join
-  da thread que chama `wait()`, e pode incluir escalonamento
-  antes da entrada no wait.
-- Round-trip bruto, leitura de tamanho conhecido e leitura
-  delimitada usam um único filho persistente por cenário.
-  Os buffers avaliados no leitor são 4, 64 e 256 KiB. Cada
-  round-trip valida os bytes recebidos e exclui spawn, aquecimento
-  e encerramento. Para o caso delimitado, o throughput inclui
-  os dois bytes do delimitador em cada direção.
-- A transferência unidirecional conta os bytes no filho. A
-  transferência bidirecional envia e drena simultaneamente,
-  verificando todos os bytes de volta. Ambas começam após o spawn
-  e terminam na resposta final do filho. Para mensagens pequenas,
-  a amostra agrega mensagens até atingir pelo menos 256 KiB de
-  entrada. A variante bidirecional inclui a criação e o join da
-  thread escritora e o custo da verificação dos bytes.
-- Pipelines nativos medem dois ou quatro estágios com spawn,
-  transferência, captura e coleta. A taxa usa a carga útil
-  entregue, sem multiplicá-la pelo número de estágios.
-  Para escalabilidade de atendimento de vários filhos após
-  spawn, veja a comparação E8 de 1, 8 e 32 processos.
-- CPU do pai é o delta durante a região cronometrada. CPU do
-  filho e pico de RSS, quando presentes, cobrem sua vida inteira.
-  O RSS do pai é o pico acumulado até o fim da série. Em Linux,
-  a contabilidade do filho pode refletir páginas residentes
-  herdadas antes de exec. Os picos servem como observações do
-  processo, sem isolar o custo de memória de cada operação.
+- Spawn isolates process creation from closing stdin and reaping. Forced termination starts after the child signals readiness. Cancellation measures the time from `request_stop()` until the waiting thread joins, including any delay before that thread enters `wait()`.
+- Raw round-trips, exact-size reads, and delimited reads use one persistent child per scenario. The buffered reader is tested with 4, 64, and 256 KiB. Every round-trip checks the returned bytes and excludes spawn, warmup, and shutdown. Delimited throughput includes the two delimiter bytes in both directions.
+- One-way transfer counts received bytes in the child. Bidirectional transfer sends and drains concurrently and validates every returned byte. Both run from after spawn to the child's final response. Small messages are repeated until at least 256 KiB of input is sent per sample. Bidirectional timing includes writer-thread creation and join, and byte validation.
+- Native pipelines measure two or four stages with creation, transfer, capture, and reaping. Throughput counts payload bytes once. E8 measures post-spawn scaling separately for 1, 8, and 32 children.
+- Parent CPU time uses the delta during the timed region. Child CPU and peak RSS cover its lifetime when available. Parent RSS is the peak up to the end of the series. Linux child RSS can reflect resident pages inherited before exec. These peaks describe the observed processes.
 
-| Cenário | Mediana | p95 | p99 |
+| Scenario | Median | p95 | p99 |
 |---|---:|---:|---:|
-| Spawn | 203,080 µs | 236,401 µs | 277,821 µs |
-| Fechar stdin e recolher | 945,152 µs | 1.095,923 µs | 1.172,362 µs |
-| Forçar encerramento e recolher | 134,670 µs | 179,491 µs | 209,241 µs |
-| Cancelar espera e fazer join | 23,600 µs | 36,290 µs | 53,190 µs |
-| Round-trip de 16 B | 12,560 µs | 13,360 µs | 17,460 µs |
-| Unidirecional de 16 MiB | 5,423 ms | 5,879 ms | 6,511 ms |
-| Bidirecional de 16 MiB | 25,340 ms | 25,939 ms | 27,113 ms |
-| Pipeline de quatro estágios e 16 MiB | 20,825 ms | 22,619 ms | 23,200 ms |
+| Spawn | 203.080 µs | 236.401 µs | 277.821 µs |
+| Close stdin and reap | 945.152 µs | 1,095.923 µs | 1,172.362 µs |
+| Force termination and reap | 134.670 µs | 179.491 µs | 209.241 µs |
+| Cancel wait and join | 23.600 µs | 36.290 µs | 53.190 µs |
+| 16 B round-trip | 12.560 µs | 13.360 µs | 17.460 µs |
+| 16 MiB one-way transfer | 5.423 ms | 5.879 ms | 6.511 ms |
+| 16 MiB bidirectional transfer | 25.340 ms | 25.939 ms | 27.113 ms |
+| Four-stage pipeline, 16 MiB | 20.825 ms | 22.619 ms | 23.200 ms |
 
-São tempos e contadores observados no ambiente de teste,
-sem metas de regressão predefinidas. As medições de baseline
-de E0, de iostream e de escalabilidade de E8 continuam
-reproduzíveis com seus executáveis originais.
+These figures are observations from the test environment. E0, the iostream benchmark, and the E8 scaling comparison can be reproduced with their original executables. In Native Lab, one sample per series exercised all 92 scenarios with headers, with ASan/UBSan, and with MinGW-w64/Wine. The same source tree passed 13 Linux header targets, 14 sanitizer targets, and five Wine targets. ConPTY was skipped under Wine as described in E9.
 
-No Native Lab, uma amostra por série percorreu os 92 cenários
-com headers, ASan/UBSan e MinGW-w64 com Wine. A suíte da mesma
-árvore passou com 13 alvos no fallback Linux, 14 com
-sanitizers e cinco no Wine, com ConPTY omitido conforme E9.
+## Implementation audit
 
-## Auditoria de entrega
-
-| Requisito | Evidência na árvore final |
+| Area | Evidence |
 |---|---|
-| Investigação, plano e E0 | Contratos e matriz inicial no início deste documento. A rodada de referência executou a suíte antes de alterar a API e preservou os CSV históricos. |
-| E1, ownership e interoperabilidade | `process_integration` transfere e readota endpoints. `posix_edge_cases` usa `write(2)` em um descritor emprestado e verifica flags e fechamento após falha. A integração de handles Windows usa a API Win32. |
-| E2, enquadramento e sessões persistentes | `buffered_integration` cruza fronteiras internas com delimitadores multibyte, verifica limites, EOF incompleto, NUL e recuperação de prefixo após timeout. O filho processa 4.096 requisições de tamanho variável, escreve duas respostas juntas por requisição e termina com status 41 após uma resposta parcial. |
-| E3 e E4, ciclo de vida | `process_integration` verifica SIGINT/SIGTERM/SIGKILL no Linux, EOF voluntário, dois pipes saturados, filho que ignora SIGTERM, timeout sem perda de posse e encerramento do grupo opt-in. Descendentes que seguram pipes cobrem saída do líder, destruição, shutdown e drenagem limitada. |
-| E5, resolução | Os casos de `which` cobrem PATH substituído, vazio e removido, cwd, busca desabilitada, candidato inacessível, caminho ausente e sufixo Windows. |
-| E6, composição | `pipeline_integration` verifica bytes após três estágios, consumidor lento, stderr por estágio, interrupção de escrita quando o consumidor sai, pipefail, stop e prazo global. Repete 24 falhas de spawn depois do primeiro estágio e verifica descritores/handles. Linux também confirma que não há filho a recolher. |
-| E7, canais adicionais | `posix_edge_cases` valida fontes e destinos cíclicos com socketpair. `posix_loopback_channel` usa TCP real no Native Lab. `process_integration` verifica passagem seletiva e colisão de nomes de handles no Windows. |
-| E8, reactor experimental | `async_integration` verifica operações em pipes, saída do filho via pidfd, cancelamento, prazo absoluto, descarte de operação pendente ao destruir o loop e consumo de CPU durante espera ociosa. O benchmark compara epoll com pumps separados para 1, 8 e 32 filhos. |
-| E9, terminal experimental | `pty_integration` verifica controle de sessão, redimensionamento, raw, SIGINT produzido pelo terminal e EOF em Linux. A compilação MinGW-w64 foi verificada. A sessão ConPTY nativa segue sem validação. |
-| E10, observabilidade | `process_integration` verifica coleta opt-in, armazenamento da amostra, métricas do líder e contabilidade separada no Job Object. As opções de controle pesquisadas e suas diferenças estão em E10. |
-| Integrações, benchmarks e exemplos | Os cinco testes `external` também funcionam sem a suíte fundamental. Os CSV registram amostras medidas e os comandos de reprodução. Os exemplos `capture` e `interactive` compilaram e executaram em Linux. |
+| E0 baseline | The benchmark and tests ran before the API changes. The historical CSVs are retained. |
+| E1 interoperability | `process_integration` releases and adopts endpoints. `posix_edge_cases` writes through a borrowed descriptor and verifies flags and cleanup after rejected adoption. The Windows handle case uses Win32 APIs. |
+| E2 framing and persistence | `buffered_integration` exercises fragmented multibyte delimiters, bounds, incomplete EOF, NUL, and preservation after timeout. A persistent fixture handles 4,096 variable-size requests, writes two replies per request in a single batch, and exits with status 41 after a partial response. |
+| E3–E4 lifecycle | `process_integration` checks Linux signals, voluntary EOF, saturated output pipes, a child that ignores SIGTERM, timeout with ownership retained, and opt-in group teardown. Descendants holding pipes exercise leader exit, destruction, shutdown, and bounded draining. |
+| E5 lookup | `which` cases cover replaced, empty, and unset PATH, working directories, disabled search, inaccessible or missing candidates, and the Windows suffix. |
+| E6 pipelines | `pipeline_integration` checks byte preservation through three stages, slow consumers, per-stage stderr, early consumer exit, pipefail, stop, and a global deadline. It repeats 24 partial launch failures and checks descriptors or handles. Linux also verifies child reaping. |
+| E7 additional channels | `posix_edge_cases` verifies cyclic mappings with socketpair. `posix_loopback_channel` uses TCP in Native Lab. `process_integration` verifies selective handle inheritance and variable collisions on Windows. |
+| E8 reactor | `async_integration` covers pipe operations, pidfd exit, cancellation, absolute deadlines, teardown with pending operations, and idle CPU. The benchmark compares epoll and separate pumps with 1, 8, and 32 children. |
+| E9 terminal | `pty_integration` covers controlling-terminal behavior, resize, raw mode, terminal-generated SIGINT, and EOF on Linux. The Windows implementation cross-compiles with MinGW-w64. |
+| E10 resource metrics | `process_integration` verifies opt-in collection, sample retention, leader metrics, and separate Job Object accounting. |
+| Integrations, benchmarks, and examples | All five external tests run independently of the core test suite. The CSVs contain recorded measurements. The capture and interactive examples built and ran on Linux. |
 
-A auditoria apertou o prazo do leitor bufferizado para incluir
-preparação e busca de delimitador, preservando os bytes obtidos
-se o prazo expirar após uma leitura. Timeout zero permite usar
-dados em memória e tentar uma leitura nativa imediata. O
-pipeline prioriza timeout e falhas de I/O sobre drenagem
-incompleta ou cancelamento induzido. No Windows, a limpeza
-de emergência do pump deixa de esperar indefinidamente quando
-o encerramento forçado retorna erro.
+The final audit extended the buffered reader deadline over delimiter preparation and search while preserving bytes obtained before timeout. A zero timeout allows use of buffered bytes and one immediate native read attempt. The pipeline prioritizes timeout and I/O errors over incomplete draining or cancellation induced by another stage. On Windows, emergency pump cleanup avoids waiting indefinitely when force termination fails.
 
-### Matriz final
+### Final validation matrix
 
-| Configuração | CTest |
+| Configuration | CTest |
 |---|---|
-| Linux Release com módulos e `import std` | 13 passaram. Loopback TCP omitido pela restrição do sandbox local. |
-| Native Lab Linux com `import std`, ASan e UBSan | 14 passaram, incluindo TCP loopback e as cinco integrações externas. |
-| Native Lab Linux com fallback de headers | 13 passaram, incluindo TCP loopback e as cinco integrações externas. |
-| Linux com núcleo e headers, todos os adaptadores opcionais desligados | 2 passaram. TCP loopback omitido pelo sandbox local. |
-| Native Lab Clang e MinGW-w64 com Wine | 5 passaram. ConPTY omitido após confirmar o defeito de anexação do Wine descrito em E9. |
+| Linux Release with modules and `import std` | 13 passed. TCP loopback was skipped due to local sandbox restrictions. |
+| Native Lab Linux with `import std`, ASan, and UBSan | 14 passed, including TCP loopback and all five external integrations. |
+| Native Lab Linux with the header fallback | 13 passed, including TCP loopback and all five external integrations. |
+| Linux core with headers and all optional adapters disabled | 2 passed. TCP loopback was skipped due to local sandbox restrictions. |
+| Native Lab Clang and MinGW-w64 with Wine | 5 passed. ConPTY was skipped due to the attachment failure described in E9. |
 
-O README caracteriza a entrega como protótipo. Os módulos
-opcionais são independentes do núcleo. A configuração de build
-e os alvos novos são C++23, sem dependência de runtime Python.
-Os quadros de teste de protocolos permanecem em
-`tests/external_tools.cpp`. O alvo interativo invoca um shell
-somente quando o teste o escolhe como executável.
-
-A autorização de shutdown forçado, o gerenciamento opt-in de
-descendentes e a diferença entre criação e comunicação em
-regime permanente são explícitos. O backend assíncrono medido
-usa Linux. A integração com executores, corrotinas, Asio e IOCP
-permanece experimental ou pesquisada conforme E8. Windows
-nativo e MSVC não foram executados, portanto a compilação e os
-resultados de runtime Windows registrados se limitam a MinGW-w64
-e Wine. Os avisos de RTTI do GNU ld na configuração MinGW são
-os mesmos registrados na validação histórica.
+The prototype builds the core independently of the optional modules and uses C++23 throughout. The experimental reactor is Linux-only. Executor, coroutine, Asio, and IOCP integration remain design options. Windows evidence covers MinGW-w64 and Wine. Native Windows and MSVC runs remain pending, and GNU ld emitted the RTTI warnings recorded in the [historical validation](validation.md#mingw-and-wine).

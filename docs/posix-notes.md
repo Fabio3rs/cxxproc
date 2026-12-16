@@ -1,111 +1,56 @@
-# Backend Linux: decisões e limites
+# Linux backend design and limits
 
-## Escopo implementado
+## Implementation
 
-O backend usa Linux e glibc 2.34 ou posterior. A interface pública é independente
-de tipos POSIX; o arquivo de implementação mantém `pid_t`, descritores, `pollfd`
-e estruturas de `posix_spawn` privados ao módulo.
+The backend requires Linux and glibc 2.34 or later. The implementation unit keeps `pid_t`, file descriptors, `pollfd`, and `posix_spawn` structures private to the module.
 
-Cada pipe é criado com `pipe2(O_CLOEXEC)`. Apenas a ponta utilizada pelo pai recebe
-`O_NONBLOCK`; os descritores 0, 1 e 2 do filho continuam síncronos. Todos os
-descritores internos são movidos para valores a partir de 3, inclusive quando o
-chamador tem um dos streams padrão fechado. As ações de spawn duplicam as fontes
-para 0/1/2 e depois executam `posix_spawn_file_actions_addclosefrom_np(3)`.
-Descritores estranhos à biblioteca não vazam para o executável.
+The backend creates pipes with `pipe2(O_CLOEXEC)` and sets `O_NONBLOCK` on the parent's end only. The child's standard descriptors remain blocking. The backend moves internal descriptors to 3 or higher, including when the caller starts with a standard descriptor closed. The spawn actions duplicate the configured sources onto descriptors 0, 1, and 2, then call `posix_spawn_file_actions_addclosefrom_np(3)` to close extra descriptors. Explicit additional channels follow the [channel mapping contract](evolution.md#e7--additional-channels).
 
-`posix_spawn` recebe argumentos separados, ambiente construído em memória e ação
-de mudança de diretório. Não há shell implícito. Um script executável com shebang
-continua seguindo as regras normais do kernel. Um arquivo sem formato executável
-não recebe uma tentativa automática por `/bin/sh`.
+`posix_spawn` receives separate arguments, an in-memory environment, and a working directory action. Executable scripts with a shebang follow the kernel's usual rules. A file with an unrecognized format fails to launch.
 
-## Caminhos e ambiente
+## Paths and environment
 
-- `command.args` exclui `argv[0]`; a biblioteca preenche este com `program`.
-- `cwd`, quando relativo, é relativo ao diretório atual do pai na chamada.
-- Caminhos relativos do programa e de arquivos de redirecionamento usam o cwd
-  efetivo do filho.
-- Nomes simples pesquisam o `PATH` do ambiente efetivo do filho. Se `PATH` estiver
-  ausente, a pesquisa falha. `PATH=""` ou uma entrada vazia representa o cwd.
-- `search_path=false` interpreta até um nome simples como caminho relativo.
-- A resolução faz consultas ao sistema de arquivos antes de `posix_spawn`; não
-  constitui uma garantia contra substituição concorrente do executável.
-- A biblioteca não muda `environ`, `cwd` ou a disposição global de sinais.
-  O aplicativo precisa sincronizar suas próprias chamadas concorrentes de
-  `setenv`, `putenv`, `unsetenv` e `chdir` com chamadas que capturam esses estados.
+- `command.args` starts after `argv[0]`. The library fills `argv[0]` from `program`.
+- A relative `cwd` is resolved against the parent's working directory at the time of the call. Relative program and redirection paths use the child's effective working directory.
+- Bare names are looked up in the child's effective `PATH`. An unset `PATH` causes lookup to fail. An empty `PATH` or an empty entry means the child's working directory.
+- With `search_path=false`, a bare name is treated as a relative path.
+- The library checks the filesystem before `posix_spawn`. Another process can replace the executable between lookup and spawn.
+- The library leaves the parent's environment, working directory, and process-wide signal dispositions alone. Synchronize calls that snapshot this state with application calls to `setenv`, `putenv`, `unsetenv`, or `chdir`.
 
-## Pump de I/O
+## I/O pump
 
-`communicate` multiplexa stdin, stdout e stderr no thread chamador. `poll` também
-observa o descritor obtido por `pidfd_open`, quando disponível, e um `eventfd`
-acionado pelo `stop_token`. Assim, o caminho comum não precisa de threads leitoras
-nem de consultas periódicas para detectar saída ou cancelamento. Se `pidfd_open`
-estiver indisponível, o backend conserva a funcionalidade verificando `waitpid`
-a cada no máximo 20 ms enquanto o filho está ativo.
+`communicate()` multiplexes stdin, stdout, and stderr on the calling thread. `poll` also watches a descriptor from `pidfd_open` when available and an `eventfd` signaled through the stop token. If `pidfd_open` is unavailable, the backend checks `waitpid` at intervals of at most 20 ms while the child is active.
 
-Cada passagem lê um número limitado de chunks por stream. Essa quota permite
-atender o outro canal e verificar o prazo mesmo quando um produtor escreve
-continuamente. O buffer de transferência é reutilizado. Captura e callback são
-opções independentes: desativar captura evita guardar a saída inteira; limitar
-captura continua drenando o pipe por padrão.
+Each pass reads a limited number of chunks per stream so the pump can service the other channel and check the deadline even under continuous output. It reuses its transfer buffer. Capture and callbacks are independent. By default, reaching the capture limit discards excess bytes while draining continues.
 
-`POLLHUP` não significa que todos os bytes foram consumidos: a leitura prossegue
-até `read` retornar zero. Escritas parciais preservam o cursor da entrada.
-`EINTR` retorna ao loop sem reiniciar o prazo. `EPIPE` fecha a entrada e marca
-`stdin_closed_early`; a saída ainda é drenada.
+After `POLLHUP`, reads continue until `read` returns zero. Partial writes advance the input cursor. `EINTR` returns control to the loop with the original deadline. `EPIPE` closes stdin and sets `stdin_closed_early` while output continues draining.
 
-Para proteger a escrita de `SIGPIPE`, o backend bloqueia esse sinal somente no
-thread que escreve, preserva um sinal previamente pendente, consome o sinal novo
-quando a escrita produz `EPIPE` e restaura a máscara. Isso custa chamadas de
-sistema por escrita, uma escolha explícita para não alterar a disposição global
-do aplicativo. O caminho de captura de saída não precisa desse trabalho.
+To handle `SIGPIPE`, the backend masks it on the writing thread, preserves any already pending signal, consumes a newly pending signal when a write returns `EPIPE`, and restores the thread's mask. These extra system calls keep the application's process-wide signal disposition intact. The output capture path needs only the read side.
 
-## Propriedade, prazo e falhas
+## Ownership, deadlines, and failures
 
-A propriedade cobre **o filho direto**. Destruição e atribuição por movimento
-encerram e recolhem um filho ainda possuído. Não há `detach`, criação de sessão,
-controle de grupo ou garantia sobre descendentes. Aplicativos não devem recolher
-estes filhos por conta própria, por exemplo com um handler que chama
-`waitpid(-1, ...)`.
+By default, a process object owns the direct child. Destruction and move assignment terminate and reap any child still owned by the object. Applications must leave reaping to the library, including when they install a generic `waitpid(-1, ...)` handler. See [process groups](evolution.md#e4--process-groups-and-descendants) for opt-in descendant management.
 
-Um prazo de `communicate` começa na entrada do método; criação do processo fica
-fora dele. Cancelamento, estouro com política `terminate` e prazo expirado matam
-e recolhem o filho direto, drenam uma quantidade limitada já disponível e fecham
-as pontas restantes. O retorno preserva os bytes e contadores já obtidos. O prazo
-não é uma garantia de tempo real: callbacks, escalonamento do SO e a recolha de
-um processo em estado não interrompível podem atrasar o retorno.
+The `communicate()` deadline starts on entry, after process creation. Cancellation, the terminate-on-overflow policy, and deadline expiry terminate and reap the child, drain a limited amount of available output, and close remaining endpoints. The result preserves the bytes and counters already collected. Callback runtime, OS scheduling, and a child blocked in an uninterruptible kernel operation can extend the elapsed time.
 
-Depois da saída normal, outro processo pode manter uma ponta herdada aberta.
-`post_exit_drain_timeout`, por padrão 250 ms, limita essa espera e informa
-`drain_timeout` com `output_incomplete`. Isso não encerra descendentes.
+Following normal exit, a descendant can still hold an inherited pipe open. `post_exit_drain_timeout` defaults to 250 ms and reports `drain_timeout` with `output_incomplete` when the drain deadline expires.
 
-`wait` não drena pipes e um timeout de `wait` deixa o processo possuído. Leituras e
-escritas manuais oferecem timeout e cancelamento por operação. O consumidor deve
-evitar esperar a saída do filho enquanto deixa um pipe de saída cheio.
+`wait()` waits for exit without draining pipes. A wait timeout leaves the child owned by the process object. Manual reads and writes support per-operation timeouts and cancellation. Drain active output pipes while waiting if the child can fill them.
 
-## Fontes primárias
+## Primary references
 
-Consultadas em 2026-12-13:
+Consulted on December 13, 2026.
 
-- [posix_spawn(3)](https://man7.org/linux/man-pages/man3/posix_spawn.3.html): ações
-  de arquivos, ambiente, processo filho e implementação glibc.
-- [pipe(2)](https://man7.org/linux/man-pages/man2/pipe.2.html) e
-  [pipe(7)](https://man7.org/linux/man-pages/man7/pipe.7.html): criação, capacidade,
-  EOF, nonblocking e `SIGPIPE`.
-- [poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html): prontidão,
-  `POLLHUP`, erros e timeout.
-- [pidfd_open(2)](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) e
-  [pidfd_send_signal(2)](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html):
-  referência estável ao filho, polling e sinalização.
-- [eventfd(2)](https://man7.org/linux/man-pages/man2/eventfd.2.html): notificação
-  consumida pelo mesmo loop de espera.
+- [posix_spawn(3)](https://man7.org/linux/man-pages/man3/posix_spawn.3.html)
+- [pipe(2)](https://man7.org/linux/man-pages/man2/pipe.2.html)
+- [pipe(7)](https://man7.org/linux/man-pages/man7/pipe.7.html)
+- [poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html)
+- [pidfd_open(2)](https://man7.org/linux/man-pages/man2/pidfd_open.2.html)
+- [pidfd_send_signal(2)](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html)
+- [eventfd(2)](https://man7.org/linux/man-pages/man2/eventfd.2.html)
 - [pthread_sigmask(3)](https://man7.org/linux/man-pages/man3/pthread_sigmask.3.html)
-  e [sigtimedwait(2)](https://man7.org/linux/man-pages/man2/sigtimedwait.2.html):
-  máscara por thread e consumo de sinal pendente.
-- [close(2)](https://man7.org/linux/man-pages/man2/close.2.html): motivo para
-  não repetir `close` após erro em Linux.
-- [wait(2)](https://man7.org/linux/man-pages/man2/waitpid.2.html): recolha e
-  distinção entre código de saída e sinal.
-- [exec(3)](https://man7.org/linux/man-pages/man3/exec.3.html): a pesquisa de
-  `execvpe` usa o ambiente do chamador, motivando resolução explícita do PATH.
-- [Commit glibc que adicionou addclosefrom_np](https://sourceware.org/pipermail/glibc-cvs/2021q3/073654.html):
-  ação que fecha todos os descritores a partir de um limite.
+- [sigtimedwait(2)](https://man7.org/linux/man-pages/man2/sigtimedwait.2.html)
+- [close(2)](https://man7.org/linux/man-pages/man2/close.2.html)
+- [wait(2)](https://man7.org/linux/man-pages/man2/waitpid.2.html)
+- [exec(3)](https://man7.org/linux/man-pages/man3/exec.3.html)
+- [glibc commit adding addclosefrom_np](https://sourceware.org/pipermail/glibc-cvs/2021q3/073654.html)

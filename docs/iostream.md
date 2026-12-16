@@ -1,8 +1,8 @@
-# Adaptador opcional de iostream
+# Optional iostream adapters
 
-O módulo `cxxproc.iostream` adapta os endpoints de bytes do módulo `cxxproc`. Ele permite usar `std::getline`, `operator>>`, `operator<<`, `read` e `write`, sem introduzir formatação ou buffering no transporte utilizado por `communicate()`.
+`cxxproc.iostream` wraps the byte endpoints from `cxxproc` for use with `std::getline`, formatted insertions and extractions, and block reads and writes. Formatting and buffering belong to the adapters. `communicate()` continues to use the byte endpoints directly.
 
-## Uso
+## Usage
 
 ```cpp
 #include <chrono>
@@ -30,64 +30,56 @@ input << "request\n" << std::flush;
 std::string reply;
 std::getline(output, reply);
 if (!input || !output) {
-    // last_error() contém o erro nativo mais recente, quando houver.
+    // last_error() reports the most recent native error, if any.
 }
 
-auto finished = input.finish(); // transmite o buffer restante e envia EOF
+auto finished = input.finish(); // Send any pending bytes and close stdin.
 if (!finished) throw std::runtime_error(finished.error().message());
 auto status = child->wait(2s);
 ```
 
-Esse padrão serve para um protocolo em que o filho lê uma solicitação, descarrega seu próprio buffer de resposta e volta a ler. Para entrada e saídas grandes e independentes, `communicate()` mantém os três canais avançando juntos. Esperar uma resposta de stdout enquanto o filho bloqueia em stderr continua sendo um problema do protocolo; `iostream` não resolve essa coordenação.
+This pattern suits a child that reads one request, flushes its response, and returns to reading. For large independent inputs and outputs, `communicate()` keeps all three channels moving. With separate streams, the caller must read every active output channel to avoid a deadlock, for example when the child fills stderr before it writes a stdout reply.
 
-## Propriedade e concorrência
+## Ownership and concurrency
 
-`take_stdin`, `take_stdout` e `take_stderr` transferem o endpoint. O processo deixa de possuir aquele canal; um `communicate()` posterior só consegue operar os endpoints que permaneceram com ele. Um endpoint entregue ao adaptador deve ser coordenado pelo chamador.
+`take_stdin()`, `take_stdout()`, and `take_stderr()` transfer ownership. A later `communicate()` services only the endpoints still owned by the process. The adapter closes its own endpoint, and the process object still owns the child lifecycle.
 
-Os wrappers não permitem cópia nem movimento. Isso mantém estáveis os ponteiros internos de `std::streambuf` e a associação entre o buffer e o stream. O próprio processo continua responsável pelo ciclo de vida do filho. O adaptador fecha apenas seu endpoint.
+The wrappers are non-copyable and non-movable, which keeps the stream buffer pointers and their associated streams stable. Separate input and output streams can be used on separate threads. Concurrent access to the same stream or buffer requires external synchronization. See [iostreams.threadsafety](https://eel.is/c++draft/iostreams.threadsafety).
 
-É possível usar um stream de entrada e outro de saída em threads distintas. Acessar o mesmo stream ou buffer simultaneamente requer sincronização externa, conforme [iostreams.threadsafety](https://eel.is/c++draft/iostreams.threadsafety). Não há mutex em cada operação do adaptador.
+## Buffering and data path
 
-## Buffering e caminho de dados
-
-| Operação | Comportamento do protótipo |
+| Operation | Prototype behavior |
 |---|---|
-| Entrada padrão | Buffer de 8 KiB, com leitura antecipada. |
-| `peek()` | Reutiliza o byte disponível sem consumi-lo. |
-| `read()` grande | Esvazia bytes já armazenados e lê diretamente para o buffer do consumidor quando possível. |
-| `unget()` | Pelo menos um byte de recuo é preservado entre recargas e após uma leitura direta. |
-| `readsome()` | Usa somente os bytes já disponíveis no buffer; pode retornar zero mesmo que o pipe nativo contenha dados. |
-| Saída padrão | Sem buffer adicional; `xsputn` escreve blocos, tratando escritas parciais. |
-| Saída com `buffer_size > 0` | Agrupa pequenas inserções e envia blocos grandes diretamente quando o buffer está vazio. |
-| `flush()` | Transmite somente o buffer do adaptador; não fecha stdin. |
-| `finish()` / `close()` | Tenta transmitir o buffer restante e fecha o endpoint, inclusive se a transmissão falhar. |
+| Default input | 8 KiB buffer with read-ahead. |
+| `peek()` | Returns a buffered byte without consuming it. |
+| Large `read()` | Consumes buffered bytes first, then reads into the destination buffer when possible. |
+| `unget()` | Preserves at least one byte of putback across refills and direct reads. |
+| `readsome()` | Consumes buffered bytes only. It can return zero while the native pipe contains data. |
+| Default output | Unbuffered. `xsputn()` writes blocks and handles partial writes. |
+| Output with `buffer_size > 0` | Batches small writes and sends large blocks directly when the buffer is empty. |
+| `flush()` | Sends pending bytes and leaves stdin open. |
+| `finish()` / `close()` | Attempts to send pending bytes and closes the endpoint, including after an error. |
 
-O padrão de saída sem buffer evita reter silenciosamente bytes em pequenas mensagens de protocolo. Para várias inserções pequenas com `operator<<`, um buffer de 8 KiB reduz chamadas ao sistema; o chamador deve executar `flush` ao terminar cada mensagem ou `finish` ao terminar a entrada. A escolha entre esses dois modos depende da granularidade das operações, e os benchmarks do projeto devem ser usados para comparar cargas representativas.
+Unbuffered output sends small protocol messages immediately. When using a buffer to batch formatted insertions, call `flush()` at each message boundary and `finish()` when input is complete. The [adapter benchmark](iostream-benchmark.md) compares the two modes.
 
-O adaptador usa exclusivamente `char`, preservando bytes NUL e valores de 0 a 255. Ele não aplica conversão de UTF-8, tradução de quebra de linha, nem locales ao transporte. As operações formatadas de `iostream` continuam usando seu locale normalmente. Os buffers são alocados uma vez por adaptador; o tamanho pode ser configurado na construção.
+The adapters use `char` and preserve all byte values, including NUL, with their original encoding and line endings. Formatted operations use the stream's regular locale. Each adapter allocates its configurable buffer at construction.
 
-Os pontos de extensão e as condições de `underflow`, `xsgetn`, `xsputn` e `overflow` são descritos em [streambuf.virt.get](https://eel.is/c++draft/streambuf.virt.get) e [streambuf.virt.put](https://eel.is/c++draft/streambuf.virt.put). O comportamento de `in_avail()` está em [streambuf.pub.get](https://eel.is/c++draft/streambuf.pub.get). Esses contratos permitem otimizar transferências em bloco sem alterar a interface de stream.
+The block transfer paths use the standard stream buffer extension points. See [streambuf.virt.get](https://eel.is/c++draft/streambuf.virt.get), [streambuf.virt.put](https://eel.is/c++draft/streambuf.virt.put), and [streambuf.pub.get](https://eel.is/c++draft/streambuf.pub.get).
 
-## EOF, falhas, timeout e cancelamento
+## EOF, errors, timeouts, and cancellation
 
-Uma leitura nativa com retorno zero representa EOF. Uma falha nativa lança `std::system_error` dentro do buffer e registra o `error` correspondente em `last_error()`. As operações do stream aplicam o contrato normal de `badbit` e da máscara `exceptions()`: sem exceções habilitadas, o chamador inspeciona o estado; com `exceptions(std::ios::badbit)`, recebe a exceção. Uma falha em `sync()` retorna -1 e `flush()` define `badbit`; o código nativo permanece em `last_error()`.
+A native read that returns zero signals EOF. On a native error, the stream buffer stores the error in `last_error()` and throws `std::system_error`. Stream operations apply the usual `badbit` and exception-mask rules. Inspect the stream state or enable `exceptions(std::ios::badbit)` to receive an exception. When `sync()` fails it returns -1, causing `flush()` to set `badbit` and leaving the native error available through `last_error()`. See [istream.unformatted](https://eel.is/c++draft/istream.unformatted) and [ostream.unformatted](https://eel.is/c++draft/ostream.unformatted).
 
-Essas regras seguem [istream.unformatted](https://eel.is/c++draft/istream.unformatted) e [ostream.unformatted](https://eel.is/c++draft/ostream.unformatted). O teste distingue uma falha de endpoint fechado de um EOF legítimo, inclusive quando a máscara pede exceções.
+Each native read or write receives `io_timeout` and `stop`. The timeout starts over per `read_some()` or `write_some()`. As long as the producer keeps supplying bytes, a single formatted extraction or `getline()` can take longer than one I/O timeout. Use `communicate()` for a deadline covering an entire finite exchange.
 
-`io_timeout` e `stop` são repassados a cada operação nativa. O timeout é reiniciado a cada `read_some`/`write_some`; ele não estabelece um prazo global para `getline`, uma extração formatada, várias inserções ou um protocolo inteiro. Um produtor que entregue poucos bytes repetidamente pode manter uma extração em andamento. Para um prazo global de execução e drenagem, use `communicate()`.
+`last_error()` retains the most recent native failure across `clear()`. Check the `result<void>` returned by `finish()` and `close()` directly. These operations preserve the stream's state bits and exception mask. If it is already in a failed state, they return the previous native error or a generic `io_error`. After `clear()` restores a good state, the historical error alone does not cause finalization to fail. `pipe_istream::close()` discards unread bytes that were prefetched into its buffer.
 
-`last_error()` conserva a falha nativa mais recente. Limpar os bits do stream com `clear()` não apaga esse histórico. `finish()` e `close()` retornam `result<void>` e não alteram a máscara nem os bits de estado do stream: seu resultado deve ser verificado diretamente. Eles tentam descarregar o buffer e sempre fecham o endpoint. Se o stream já estiver em estado de falha, também retornam a falha nativa anterior ou um `io_error` genérico quando não houver erro nativo registrado. Isso permite descobrir uma falha anterior de escrita sem buffer ao verificar a finalização. Se o consumidor tiver reconhecido a falha com `clear()` e o stream estiver em bom estado, o histórico em `last_error()` não impede uma finalização bem-sucedida. Ao fechar a entrada por `pipe_istream::close()`, bytes antecipadamente lidos são descartados.
+## Destruction and limits
 
-## Destruição e limites
+The output adapter destructor closes the endpoint and discards any pending buffered bytes. Call `finish()` explicitly to send those bytes and report failure. See [ostream.cons](https://eel.is/c++draft/ostream.cons) and [streambuf.cons](https://eel.is/c++draft/streambuf.cons).
 
-O destrutor de `pipe_ostream` fecha o endpoint sem tentar descarregar o buffer opcional. Isso evita introduzir uma escrita que possa bloquear durante a destruição; bytes que ainda estiverem nesse buffer são descartados. No padrão sem buffer, não há bytes pendentes no adaptador. A conclusão que precisa reportar falhas deve chamar `finish()` explicitamente.
+These are blocking, sequential byte streams. Seeking, wide characters, encoding detection, terminal behavior, and event-loop integration are outside the adapter's scope. The caller services all output channels for persistent processes. For finite exchanges, `communicate()` can service the owned channels together.
 
-Os destruidores de `std::basic_ostream` e `std::basic_streambuf` não fornecem um descarregamento automático para um buffer derivado: veja [ostream.cons](https://eel.is/c++draft/ostream.cons) e [streambuf.cons](https://eel.is/c++draft/streambuf.cons). O comportamento acima é deliberado e faz parte do contrato do protótipo.
+## Validation
 
-Seeking não é suportado. O adaptador é bloqueante e não oferece integração com um event loop. Não há `wchar_t`, detecção de encoding, manipulação de terminal, nem coordenação automática com stderr. Para processos persistentes, o consumidor mantém um leitor ativo para cada canal que possa produzir dados; para execuções finitas, o pump de `communicate()` já concentra essa responsabilidade.
-
-## Verificação incluída
-
-`tests/iostream_tests.cpp` usa o mesmo executável filho C++ que os testes do núcleo. Os oito cenários passaram no build Release local com GCC 14.2. Eles cobrem formatação e leitura de linhas atravessando recargas, `peek` e `unget`, pedido/resposta com `flush` sem fechar stdin, transferência binária de mais de 1 MiB com escritor e leitor concorrentes, distinção entre erro e EOF, máscara de exceções, timeout, cancelamento, pipe quebrado e a política explícita do destrutor. O teste de escrita após `close()` verifica também o modo com buffer, no qual `sputc()` normalmente poderia aceitar um byte sem chamar uma função virtual.
-
-`bench/iostream.cpp` compara transporte direto, escrita em bloco por stream e pequenas inserções com dois tamanhos de buffer. Metodologia, resultados e limites estão em `iostream-benchmark.md`.
+The eight scenarios in [iostream_tests.cpp](../tests/iostream_tests.cpp) passed in the local GCC 14.2 Release build. They cover formatting and line reads across refills, `peek()` and `unget()`, request/response with `flush()`, concurrent binary transfer exceeding 1 MiB, EOF and native errors, exception masks, timeout, cancellation, broken pipes, and destructor behavior. Writing after close is tested with buffering enabled, where `sputc()` can otherwise accept a byte without a virtual call.

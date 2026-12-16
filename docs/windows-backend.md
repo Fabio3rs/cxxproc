@@ -1,33 +1,19 @@
-# Backend Windows: decisões a partir das APIs nativas
+# Windows backend design
 
-Esta nota registra o desenho do backend Windows do protótipo. A validação de
-runtime depende de executar os testes em Windows; uma compilação cruzada não
-valida as regras de herança, cancelamento e EOF em execução.
+This note describes the prototype's native Windows backend. Native execution is needed to validate handle inheritance, cancellation, and pipe EOF. See the [validation matrix](validation.md) for results from cross-compilation and Wine.
 
-## Pipes e execução simultânea
+## Pipes and concurrent I/O
 
-`CreatePipe` oferece uma implementação pequena de pipes anônimos, mas a
-documentação exclui E/S overlapped e informa que seu parâmetro `lpOverlapped` é
-ignorado. Usar esses pipes com E/S bloqueante exigiria leitores/escritor em
-threads separadas para manter os três canais progredindo. Para o protótipo,
-escolhemos pares de named pipes locais com nome interno exclusivo:
+`CreatePipe` creates anonymous pipes with synchronous I/O. Servicing all three standard streams with blocking calls would require separate reader and writer threads. The prototype uses local byte-mode named pipes with unique internal names.
 
-- A ponta do pai é criada com `FILE_FLAG_OVERLAPPED`.
-- A ponta entregue ao filho é aberta sem esse flag, preservando o comportamento
-  síncrono esperado pelos descritores padrão de programas comuns.
-- O modo de dados é `PIPE_TYPE_BYTE`; o kernel não fornece linhas nem mensagens.
-- `PIPE_WAIT` é combinado com overlapped. `PIPE_NOWAIT` tem uma finalidade
-  histórica distinta e a própria documentação desaconselha tratá-lo como E/S
-  assíncrona.
-- O pai aguarda eventos separados para stdin, stdout, stderr e o processo.
-  Esse conjunto pequeno cabe em `WaitForMultipleObjects` sem IOCP.
+- The parent opens its endpoints with `FILE_FLAG_OVERLAPPED`. The child receives synchronous endpoints.
+- `PIPE_TYPE_BYTE` delivers a byte stream. Line and message boundaries belong to the caller's protocol.
+- The backend combines `PIPE_WAIT` with overlapped I/O. `PIPE_NOWAIT` is a legacy nonblocking mode.
+- The parent waits on separate events for stdin, stdout, and stderr along with the process handle. The set fits in `WaitForMultipleObjects`.
 
-O `communicate` mantém no máximo uma operação pendente por canal, reutiliza seus
-buffers e executa callbacks no mesmo thread que chamou a função. Esse desenho
-evita threads por canal. A API continua bloqueante para o chamador enquanto seu
-laço interno progride todos os canais.
+`communicate()` keeps at most one outstanding operation per channel and reuses its buffers. The calling thread services all channels and runs callbacks before the call returns.
 
-Fontes oficiais:
+Official references
 
 - [Anonymous Pipe Operations](https://learn.microsoft.com/en-us/windows/win32/ipc/anonymous-pipe-operations)
 - [Synchronous and Overlapped Pipe I/O](https://learn.microsoft.com/en-us/windows/win32/ipc/synchronous-and-overlapped-input-and-output)
@@ -35,29 +21,15 @@ Fontes oficiais:
 - [ConnectNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-connectnamedpipe)
 - [WaitForMultipleObjects](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitformultipleobjects)
 
-## Cancelamento e vida útil
+## Cancellation and lifetime
 
-`CancelIoEx` solicita o cancelamento, mas não aguarda sua conclusão. O buffer e
-a estrutura `OVERLAPPED` devem permanecer vivos até a operação terminar. Em
-todos os caminhos de saída, o backend precisa cancelar as operações pendentes e
-recolher seus resultados com `GetOverlappedResult` antes de liberar a memória ou
-fechar os eventos.
+`CancelIoEx` requests cancellation. Buffers and `OVERLAPPED` structures must remain valid until the operation completes. On each exit path, the backend cancels outstanding operations and collects their results with `GetOverlappedResult` before freeing memory or closing events. An operation can still complete normally while cancellation is being requested.
 
-O timeout limita a espera de trabalho normal. Depois de timeout, cancelamento
-ou limite de captura com política de término, o protótipo encerra e aguarda o
-filho direto, recolhe até 16 rodadas prontas de saída e fecha os canais. Ele não
-acrescenta a tolerância normal de drenagem a um timeout já vencido. O
-recolhimento de cancelamento e a confirmação de término do processo ainda
-dependem do kernel; não se promete um limite de latência de tempo real. A
-documentação também permite que uma operação termine normalmente enquanto o
-cancelamento está sendo solicitado.
+After a timeout, cancellation, or terminate-on-overflow, the backend terminates and waits for the child, collects up to 16 rounds of ready output, and closes the channels. The normal post-exit drain allowance is bypassed on these paths. The kernel still controls completion of cancellation and termination, so the elapsed time can exceed the configured timeout.
 
-EOF do pipe e término do processo são eventos diferentes. Descendentes podem
-reter um handle de escrita mesmo depois de o processo direto terminar. Uma
-política de tempo de drenagem após o término impede uma espera indefinida nessa
-situação, preservando no resultado a indicação de saída incompleta.
+Process exit and pipe EOF are separate events. A descendant can retain a write handle after the direct child exits. The post-exit drain deadline bounds that wait and reports incomplete output.
 
-Fontes oficiais:
+Official references
 
 - [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)
 - [Canceling Pending I/O Operations](https://learn.microsoft.com/en-us/windows/win32/fileio/canceling-pending-i-o-operations)
@@ -65,72 +37,36 @@ Fontes oficiais:
 - [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile)
 - [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)
 
-## Herança de handles e ambiente
+## Handle inheritance and environment
 
-`STARTUPINFOEXW` com `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restringe os handles
-entregues ao processo criado. Os handles da lista ainda precisam estar marcados
-como herdáveis, e a chamada de `CreateProcessW` deve usar
-`bInheritHandles=TRUE`. O pai fecha suas cópias das pontas do filho assim que a
-criação termina. Isso é necessário para que EOF e pipe quebrado sejam
-observáveis.
+`STARTUPINFOEXW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limits the handles inherited by the child. Listed handles must be inheritable, and the call to `CreateProcessW` uses `bInheritHandles=TRUE`. The parent closes its copies of the child's endpoints after process creation so that EOF and broken-pipe conditions are observable.
 
-O bloco de ambiente é construído separadamente a partir de
-`GetEnvironmentStringsW`, quando a herança é solicitada. Os ajustes usam nomes
-sem distinção entre maiúsculas e minúsculas, preservam entradas internas como
-`=C:`, ordenam as entradas e terminam o bloco com dois caracteres NUL.
-`CREATE_UNICODE_ENVIRONMENT` identifica o bloco UTF-16. Nenhuma alteração do
-ambiente global do pai é necessária.
+When inheritance is enabled, the backend copies `GetEnvironmentStringsW` into a separate environment block. It applies updates case-insensitively, preserves internal entries such as `=C:`, sorts the entries, and ends the block with two NUL characters. `CREATE_UNICODE_ENVIRONMENT` identifies the UTF-16 block. The parent's environment is left intact.
 
-Fontes oficiais:
+Official references
 
 - [UpdateProcThreadAttribute](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
 - [CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
 - [Environment Variables](https://learn.microsoft.com/en-us/windows/win32/procthread/environment-variables)
 - [CompareStringOrdinal](https://learn.microsoft.com/en-us/windows/win32/api/stringapiset/nf-stringapiset-comparestringordinal)
 
-## Argumentos, nomes e limites
+## Arguments, names, and limits
 
-`CreateProcessW` recebe uma linha de comando mutável. O vetor de argumentos da
-API C++ é serializado segundo as regras do CRT Microsoft, incluindo argumentos
-vazios, espaços, aspas e barras invertidas imediatamente anteriores a aspas ou
-ao delimitador final. Programas que implementam seu próprio parser podem usar
-outra convenção. Scripts `.cmd` e `.bat` requerem um interpretador explícito.
+`CreateProcessW` takes a mutable command line. The backend serializes the C++ argument vector using Microsoft's CRT rules for empty arguments, spaces, quotes, and backslashes preceding a quote or closing delimiter. Programs with their own parsers may use different conventions. To launch `.cmd` or `.bat` scripts, specify an interpreter explicitly.
 
-Os nomes internos dos pipes não fazem parte da API pública. Usamos acesso local,
-instância única, nomes gerados por `BCryptGenRandom` e uma DACL que concede
-acesso apenas ao SID do usuário efetivo. O descritor padrão de named pipes
-concederia leitura a Everyone e ao usuário anônimo. Isso não tenta criar uma
-fronteira de isolamento contra outro processo da mesma conta.
+The backend creates local, single-instance named pipes with names generated by `BCryptGenRandom` and a DACL granting access to the effective user's SID. The default named-pipe descriptor would grant read access to Everyone and anonymous users. Another process running as the same user is inside the same access boundary.
 
-A busca de executáveis usa o `PATH` do ambiente final do filho, incluindo
-substituições da chamada. Entradas vazias e relativas são resolvidas contra
-`cwd`; um nome sem extensão recebe `.exe`. `PATH` ausente resulta em erro de
-arquivo não encontrado. Não há pesquisa por `PATHEXT` nem pesquisa adicional
-implícita pelo `PATH` do pai. Caminhos relativos a uma unidade, como `C:tool`,
-são rejeitados por sua dependência de estado implícito da unidade; use um
-caminho absoluto ou relativo comum. Arquivos de redirecionamento relativos
-também são resolvidos contra `cwd`.
+Executable lookup uses the child's effective `PATH`. Empty and relative entries are resolved against the child's working directory, and bare names without an extension receive `.exe`. An unset `PATH` yields a file-not-found error for bare-name lookup. The lookup is independent of `PATHEXT` and any separate search in the parent's environment. Use an absolute or ordinary relative path. Drive-relative paths such as `C:tool` depend on per-drive state and are rejected. Relative redirection paths use the child's working directory.
 
-Para `inherit`, o protótipo duplica o handle padrão do pai e herda apenas a
-cópia. Se o processo do pai não possui um handle padrão, o fluxo recebe `NUL`.
-A política de encerramento atua sobre o filho direto. Descendentes não são
-automaticamente encerrados, pois não usamos Job Objects neste protótipo.
+For `inherit()`, the backend duplicates the parent's standard handle and passes the copy to the child. If the parent's handle is missing, the child receives `NUL`. Termination applies to the direct child by default. See [Job Objects](evolution.md#e4--process-groups-and-descendants) for opt-in descendant management.
 
-`FlushFileBuffers` não implementa o contrato desejado de `ostream::flush`: na
-ponta de servidor de um named pipe, ele pode aguardar o cliente consumir os
-bytes. O adaptador `iostream` apenas transfere seu buffer ao backend.
+`FlushFileBuffers` on the server end of a named pipe can wait for the client to consume the bytes. The iostream adapter's `flush()` only transfers bytes from its own buffer to the backend.
 
-O código de saída do Windows tem 32 bits sem sinal. O estado de término é
-determinado aguardando o handle do processo, pois 259, também usado por
-`STILL_ACTIVE`, pode ser um código final legítimo.
+Windows exit codes are unsigned 32-bit values. The backend checks whether the process handle is signaled because 259, also used by `STILL_ACTIVE`, is a valid final exit code.
 
-O fechamento normal usa `CloseHandle`, sem reutilização de instância e sem
-`DisconnectNamedPipe`. Essa última operação descarta explicitamente os bytes
-que o cliente ainda não leu. A suíte em Windows deve verificar particularmente
-o último bloco de stdin seguido de fechamento, inclusive quando o filho demora
-a iniciar a leitura; uma compilação cruzada não demonstra essa propriedade.
+Normal teardown uses `CloseHandle` without reusing the instance. `DisconnectNamedPipe` would discard pending bytes the client has yet to read. Native Windows validation still needs to exercise a final stdin write followed by close, including when the child starts reading late.
 
-Fontes oficiais:
+Official references
 
 - [Parsing C Command-Line Arguments](https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments?view=msvc-170)
 - [Named Pipe Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
