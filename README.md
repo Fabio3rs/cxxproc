@@ -6,6 +6,8 @@ O projeto foi criado como protótipo para avaliar arquitetura, ergonomia e compo
 
 ## Executar e capturar
 
+Para executar um comando e aguardar a saída, use `run()`. Este exemplo requer Git no `PATH`.
+
 ```cpp
 #include <chrono>
 #include <iostream>
@@ -14,28 +16,27 @@ import cxxproc;
 using namespace std::chrono_literals;
 
 int main() {
-    auto result = cxxproc::run({
-        .program = "cmake",
-        .args = {"--version"},
-        .env = {.changes = {{"LC_ALL", "C"}}}
-    }, {
-        .timeout = 5s,
-        .max_capture_bytes = 1024 * 1024
-    });
+    auto r = cxxproc::run({
+        .program = "git",
+        .args = {"--version"}
+    }, {.timeout = 5s});
 
-    if (!result) {
-        std::cerr << result.error().message() << '\n';
+    if (!r) {
+        std::cerr << r.error().message() << '\n';
         return 1;
     }
-    std::cout << result->out;
-    std::cerr << result->err;
-    return result->success() ? 0 : 1;
+
+    std::cout << r->out;
+    std::cerr << r->err;
+    return r->success() ? 0 : 1;
 }
 ```
 
+Um comando que termina com código diferente de zero ainda produz um `completion`. Use `!r` para detectar um erro da chamada e `r->success()` para verificar o resultado do comando.
+
 Os argumentos excluem `argv[0]`. Não há shell implícito. O ambiente e o cwd do pai permanecem intactos. Por padrão, os três streams são pipes; `run()`/`communicate()` fecham stdin após enviar `input`, inclusive quando ele está vazio.
 
-`result->success()` verifica o motivo do término e o status do processo. Verifique também `stdout_truncated`, `stderr_truncated` e `output_incomplete` quando a integridade da saída capturada for necessária.
+Verifique também `stdout_truncated`, `stderr_truncated` e `output_incomplete` quando a integridade da saída capturada for necessária.
 
 ## Compilar
 
@@ -60,13 +61,13 @@ ctest --test-dir build --output-on-failure
 
 Esse comando Windows é o gate a executar, não um resultado já confirmado. O alvo usa as bibliotecas nativas `bcrypt` e `advapi32`.
 
-Para consumir pelo CMake:
+Para usar uma cópia do repositório em `external/cxxproc` com um alvo `my_app` já definido:
 
 ```cmake
-add_subdirectory(path/to/cxxproc-prototype)
+add_subdirectory(external/cxxproc)
 target_link_libraries(my_app PRIVATE cxxproc::cxxproc)
 # Acrescentar somente se houver import cxxproc.iostream:
-target_link_libraries(my_app PRIVATE cxxproc::iostream)
+# target_link_libraries(my_app PRIVATE cxxproc::iostream)
 ```
 
 Opções CMake:
@@ -87,77 +88,131 @@ Use `-DCXXPROC_IMPORT_STD=ON` para exigir o módulo ou `OFF` para usar headers n
 
 O [teste de importação](tests/import_std.cpp) mostra como usar `import std;` junto com `import cxxproc;`. Para reproduzir o teste cruzado com MinGW e Wine, consulte [a validação](docs/validation.md#mingw-e-wine).
 
-## Opções de execução
+## Ambiente e redirecionamento
 
-```cpp
-cxxproc::command cmd{
-    .program = "compiler",
-    .args = {"source.cpp", "-o", "program"},
-    .cwd = "work",
-    .env = {
-        .inherit = true,
-        .changes = {
-            {"MODE", "release"},
-            {"EMPTY_VALUE", ""},
-            {"REMOVE_THIS", std::nullopt}
-        }
-    },
-    .in = cxxproc::redirect::null(),
-    .out = cxxproc::redirect::file("stdout.log"),
-    .err = cxxproc::redirect::file("stderr.log", true)
-};
+Os próximos três programas recebem em `argv[1]` o caminho do [executável auxiliar](tests/child.cpp) compilado com os testes. Para testar o exemplo abaixo no Linux, salve-o como `ambiente.cpp` na raiz do repositório e acrescente ao fim do `CMakeLists.txt`:
+
+```cmake
+add_executable(ambiente ambiente.cpp)
+target_link_libraries(ambiente PRIVATE cxxproc::cxxproc)
 ```
 
-O exemplo acima é um trecho ilustrativo. Os arquivos relativos de redirecionamento usam o cwd do filho. `inherit()`, `pipe()`, `null()` e `file(path, append)` estão disponíveis para os três streams; `to_stdout()` é exclusivo de stderr.
+Com a configuração padrão da seção [Compilar](#compilar), execute a partir da raiz do projeto:
+
+```sh
+cmake --build build --target ambiente cxxproc_test_child
+./build/ambiente ./build/cxxproc_test_child
+```
+
+O modo `env` imprime as variáveis solicitadas. Este programa grava `MODE=release` e `EMPTY_VALUE=` em `cxxproc-env.log` no diretório atual, substituindo o conteúdo anterior.
+
+```cpp
+#include <iostream>
+import cxxproc;
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    auto r = cxxproc::run({
+        .program = argv[1],
+        .args = {"env", "MODE", "EMPTY_VALUE"},
+        .env = {.changes = {{"MODE", "release"}, {"EMPTY_VALUE", ""}}},
+        .in = cxxproc::redirect::null(),
+        .out = cxxproc::redirect::file("cxxproc-env.log"),
+        .err = cxxproc::redirect::inherit()
+    });
+    if (!r) std::cerr << r.error().message() << '\n';
+    return r && r->success() ? 0 : 1;
+}
+```
+
+Use `std::nullopt` para remover uma variável herdada e `""` para mantê-la com valor vazio. Os arquivos relativos de redirecionamento usam o cwd do filho. `inherit()`, `pipe()`, `null()` e `file(path, append)` estão disponíveis para os três streams; `to_stdout()` é exclusivo de stderr.
 
 `search_path=true` pesquisa no `PATH` efetivo do filho, depois dos overrides de ambiente. Sem `PATH`, uma pesquisa de nome simples falha. Entradas vazias de `PATH` representam o cwd do filho. Um caminho com diretório, ou `search_path=false`, permite execução sem pesquisa. No Windows, nomes sem extensão recebem `.exe`; não se usa `PATHEXT` nem um interpretador de comandos.
 
-## Entrada e saída em fluxo
+## Entrada binária e saída em fluxo
+
+O modo `echo` devolve os bytes recebidos. O exemplo conta os três bytes de `A\0B`, inclusive o NUL, sem acumular a saída em `r->out`.
 
 ```cpp
-std::uint64_t received = 0;
-auto result = cxxproc::run(cmd, {
-    .input = binary_or_text_input,
-    .timeout = 30s,
-    .buffer_size = 64 * 1024,
-    .capture_stdout = false,
-    .capture_stderr = false,
-    .on_output = [&](cxxproc::channel stream, std::span<const std::byte> bytes) {
-        received += bytes.size();
-        consume_chunk(stream, bytes);
+#include <chrono>
+#include <iostream>
+#include <string_view>
+import cxxproc;
+
+using namespace std::chrono_literals;
+using namespace std::string_view_literals;
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    std::size_t received = 0;
+    auto r = cxxproc::run({
+        .program = argv[1],
+        .args = {"echo"},
+        .err = cxxproc::redirect::inherit()
+    }, {
+        .input = "A\0B"sv,
+        .timeout = 5s,
+        .capture_stdout = false,
+        .on_output = [&](cxxproc::channel, auto bytes) {
+            received += bytes.size();
+        }
+    });
+    if (!r) {
+        std::cerr << r.error().message() << '\n';
+        return 1;
     }
-});
+    std::cout << received << " bytes\n";
+    return r->success() && received == 3 ? 0 : 1;
+}
 ```
 
-`cmd`, `binary_or_text_input` e `consume_chunk` pertencem ao consumidor nesse trecho. Para observar dados via callback, configure os streams desejados como `pipe()`. A visão dos bytes vale apenas durante a chamada. Um bloco pode terminar no meio de uma linha, de uma mensagem ou de uma sequência UTF-8. O callback executa no thread chamador e deve retornar para o pump continuar.
+Para observar dados via callback, configure os streams desejados como `pipe()`. A visão dos bytes vale apenas durante a chamada. Um bloco pode terminar no meio de uma linha, de uma mensagem ou de uma sequência UTF-8. O callback executa no thread chamador e deve retornar para o pump continuar.
 
 A entrada é emprestada até a função retornar. `std::string_view` preserva NUL quando construído com tamanho explícito. A saída capturada também preserva bytes; não há transcodificação ou normalização de fim de linha.
 
 ## Uso interativo com iostream
 
+Use `spawn()` para manter o processo aberto entre mensagens. O modo `lines` responde a cada linha com o prefixo `reply:`. Vincule este programa a `cxxproc::iostream`.
+
 ```cpp
-auto child = cxxproc::spawn({
-    .program = server_path,
-    .args = {"lines"},
-    .err = cxxproc::redirect::inherit()
-});
-if (!child) throw std::runtime_error(child.error().message());
+#include <chrono>
+#include <iostream>
+#include <string>
+import cxxproc.iostream;
 
-cxxproc::pipe_ostream input{
-    child->take_stdin(), {.buffer_size = 8192, .io_timeout = 2s}
-};
-cxxproc::pipe_istream output{
-    child->take_stdout(), {.io_timeout = 2s}
-};
+using namespace std::chrono_literals;
 
-input << "hello\n" << std::flush;
-std::string reply;
-std::getline(output, reply);
-auto closed = input.finish();
-auto status = child->wait(2s);
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    auto child = cxxproc::spawn({
+        .program = argv[1],
+        .args = {"lines"},
+        .err = cxxproc::redirect::inherit()
+    });
+    if (!child) {
+        std::cerr << child.error().message() << '\n';
+        return 1;
+    }
+
+    cxxproc::pipe_ostream input{child->take_stdin(), {.io_timeout = 2s}};
+    cxxproc::pipe_istream output{child->take_stdout(), {.io_timeout = 2s}};
+
+    for (auto message : {"hello", "again"}) {
+        if (!(input << message << '\n' << std::flush)) return 1;
+        std::string reply;
+        if (!std::getline(output, reply)) return 1;
+        std::cout << reply << '\n';
+    }
+
+    if (!input.finish()) return 1; // EOF para o filho sair do loop de leitura
+    auto status = child->wait(2s);
+    return status && status->success() ? 0 : 1;
+}
 ```
 
-O exemplo completo com tratamento de erros está em `examples/interactive.cpp`. Ele usa um protocolo curto de pedido/resposta do fixture. Transmissões volumosas simultâneas exigem `communicate()` ou um consumidor que atenda todos os canais; a presença de streams não cria esse agendamento.
+A saída esperada é `reply:hello` seguida de `reply:again`, em linhas separadas. Veja também [o exemplo com exceções de stream](examples/interactive.cpp).
+
+Transmissões volumosas simultâneas exigem `communicate()` ou um consumidor que atenda todos os canais; a presença de streams não cria esse agendamento.
 
 Entrada tem buffer de 8 KiB por padrão. Saída não adiciona buffer por padrão; `buffer_size=8192` agrupa inserções pequenas. `flush()` envia os bytes pendentes sem fechar stdin. `finish()`/`close()` enviam, fecham e retornam erros; o destrutor apenas fecha, sem escrita potencialmente bloqueante. Com buffer opcional, chame `finish()` explicitamente.
 
