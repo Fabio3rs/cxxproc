@@ -1,0 +1,52 @@
+# Diretórios de build
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+
+# CMake, CTest e Ninja
+/CMakeCache.txt
+/CMakeFiles/
+/CMakeUserPresets.json
+/CTestTestfile.cmake
+/Testing/
+/cmake_install.cmake
+/compile_commands.json
+/*.ninja
+/.ninja_*
+
+# Módulos C++ compilados
+gcm.cache/
+*.gcm
+*.pcm
+*.bmi
+*.ifc
+*.modmap
+
+# Objetos, bibliotecas e executáveis
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.exe
+*.pdb
+*.ilk
+/cxxproc_tests
+/cxxproc_*_tests
+/cxxproc_test_child
+/cxxproc_bench
+/cxxproc_iostream_bench
+/cxxproc_capture
+/cxxproc_interactive
+
+# Cache e configurações locais
+/.cache/
+/.vs/
+/.idea/
+/.aws/
+
+# Pacote local do protótipo
+/cxxproc-prototype.zip
