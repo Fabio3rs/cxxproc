@@ -74,7 +74,12 @@ Opções CMake:
 | Opção | Padrão | Efeito |
 |---|---|---|
 | `CXXPROC_BUILD_IOSTREAM` | `ON` | Constrói o adaptador separado |
+| `CXXPROC_BUILD_BUFFERED` | `ON` | Constrói o leitor bufferizado opcional |
+| `CXXPROC_BUILD_PIPELINE` | `ON` | Constrói o módulo opcional de pipelines |
+| `CXXPROC_BUILD_ASYNC` | `ON` | Constrói o reactor experimental no Linux |
+| `CXXPROC_BUILD_PTY` | `ON` | Constrói o módulo experimental PTY/ConPTY |
 | `CXXPROC_BUILD_TESTS` | `ON` | Constrói testes C++ de integração |
+| `CXXPROC_BUILD_EXTERNAL_TESTS` | `OFF` | Registra testes de integração com ferramentas instaladas em Linux nativo |
 | `CXXPROC_BUILD_BENCHMARKS` | `ON` | Constrói benchmarks reproduzíveis |
 | `CXXPROC_BUILD_EXAMPLES` | `ON` | Constrói exemplos completos |
 | `CXXPROC_IMPORT_STD` | `AUTO` | Prefere o módulo nativo, compila a interface local com Clang e libstdc++ se faltar o manifesto ou usa headers nas demais configurações sem suporte |
@@ -111,6 +116,8 @@ cxxproc::command cmd{
 O exemplo acima é um trecho ilustrativo. Os arquivos relativos de redirecionamento usam o cwd do filho. `inherit()`, `pipe()`, `null()` e `file(path, append)` estão disponíveis para os três streams; `to_stdout()` é exclusivo de stderr.
 
 `search_path=true` pesquisa no `PATH` efetivo do filho, depois dos overrides de ambiente. Sem `PATH`, uma pesquisa de nome simples falha. Entradas vazias de `PATH` representam o cwd do filho. Um caminho com diretório, ou `search_path=false`, permite execução sem pesquisa. No Windows, nomes sem extensão recebem `.exe`; não se usa `PATHEXT` nem um interpretador de comandos.
+
+Use `cxxproc::which(program, options)` para consultar o [mesmo resolvedor de executáveis](docs/evolution.md#e5--descoberta-de-executáveis) antes de criar um processo.
 
 ## Entrada e saída em fluxo
 
@@ -163,13 +170,27 @@ Entrada tem buffer de 8 KiB por padrão. Saída não adiciona buffer por padrão
 
 Os adaptadores recebem propriedade exclusiva dos endpoints e não são movíveis. Um endpoint transferido por `take_*()` deixa de ser atendido por `communicate()`.
 
+Para enquadrar dados binários ou linhas com um prazo por operação, use o [leitor bufferizado](docs/evolution.md#e2--leitor-bufferizado).
+
+O módulo [`cxxproc.pipeline`](docs/evolution.md#e6--pipelines) conecta subprocessos por pipes nativos e conserva o status individual de cada estágio.
+
+Para canais além dos streams padrão, consulte [o mapeamento de descritores Linux e handles Windows](docs/evolution.md#e7--canais-adicionais).
+
 ## Ciclo de vida e limites
 
-O objeto `process` possui o filho direto. `wait()` somente espera; `communicate()` atende os pipes e espera. Destruir um processo ainda ativo o encerra e recolhe seu status. Não há detach nem gestão de árvore de processos neste protótipo.
+O objeto `process` possui o filho direto. `wait()` somente espera; `communicate()` atende os pipes e espera. Destruir um processo ainda ativo o encerra e recolhe seu status. O gerenciamento de descendentes é opt-in com `.process_group = cxxproc::group::new_group`. Consulte [os contratos de grupos](docs/evolution.md#e4--grupos-e-descendentes).
 
-O timeout de `communicate()` começa após o spawn e inclui a troca de dados. Cancelamento e timeout encerram o filho direto e retornam a saída parcial. Limpeza pelo sistema operacional e callbacks não têm garantia de tempo real. Um prazo separado de drenagem após a saída do filho evita espera indefinida quando um descendente retém um pipe.
+`shutdown()` drena os pipes próprios enquanto aguarda a saída do filho e permite autorizar encerramento forçado após os prazos configurados. Consulte o [contrato de encerramento](docs/evolution.md#e3--encerramento-cooperativo-e-forçado).
+
+O timeout de `communicate()` começa após o spawn e inclui a troca de dados. Cancelamento e timeout encerram o filho direto ou o grupo opt-in e retornam a saída parcial. Limpeza pelo sistema operacional e callbacks não têm garantia de tempo real. Um prazo separado de drenagem após a saída do filho evita espera indefinida quando um descendente retém um pipe.
 
 O limite padrão de captura é 8 MiB por stream. O comportamento padrão trunca a retenção e continua drenando; `overflow_policy::terminate` encerra o filho ao exceder o limite. O limite controla bytes retidos, não o RSS exato.
+
+Use `collect_usage=true` em `command` para consultar [métricas de encerramento](docs/evolution.md#e10--recursos-e-observabilidade).
+
+Veja também os [testes externos opcionais](docs/evolution.md#integrações-externas-opcionais) com Git, Neovim, LLVM e ferramentas de terminal.
+
+O [benchmark de transporte](docs/evolution.md#benchmarks-de-transporte-completos) mede criação, encerramento, leitura e pipelines em tamanhos de 16 B a 16 MiB.
 
 ## Organização
 

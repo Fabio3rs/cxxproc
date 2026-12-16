@@ -31,11 +31,15 @@ module;
 #include <signal.h>
 #include <spawn.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include <termios.h>
 
 module cxxproc;
 #ifdef CXXPROC_IMPORT_STD
@@ -83,8 +87,24 @@ result<unique_fd> above_stdio(unique_fd fd) {
 struct pipe_state {
     unique_fd handle;
     bool eof = false;
+    bool terminal = false;
     explicit pipe_state(unique_fd fd) noexcept : handle(std::move(fd)) {}
 };
+
+result<std::unique_ptr<pipe_state>> adopt_pipe(unique_fd fd, int direction) {
+    const int flags = ::fcntl(fd.value, F_GETFL);
+    if (flags < 0) return std::unexpected(native_error("fcntl(F_GETFL)"));
+    struct stat info{};
+    if (::fstat(fd.value, &info) < 0)
+        return std::unexpected(native_error("fstat(adopt pipe)"));
+    if (!S_ISFIFO(info.st_mode) || (flags & O_ACCMODE) != direction)
+        return std::unexpected(invalid("adopt pipe type or direction"));
+    if (::fcntl(fd.value, F_SETFD, FD_CLOEXEC) < 0)
+        return std::unexpected(native_error("fcntl(F_SETFD)"));
+    if (::fcntl(fd.value, F_SETFL, flags | O_NONBLOCK) < 0)
+        return std::unexpected(native_error("fcntl(F_SETFL)"));
+    return std::make_unique<pipe_state>(std::move(fd));
+}
 
 exit_status decode_status(int status) noexcept {
     if (WIFEXITED(status)) return {static_cast<std::uint32_t>(WEXITSTATUS(status)), 0};
@@ -96,17 +116,59 @@ struct process_state {
     pid_t pid = -1;
     unique_fd pidfd;
     std::optional<exit_status> status;
+    bool grouped = false;
+    std::optional<clock::time_point> usage_start;
+    std::optional<process_usage> usage;
 
-    int send_kill() noexcept {
+    void record_usage(const rusage& native) noexcept {
+        using namespace std::chrono;
+        resource_usage child{
+            .user_cpu = seconds(native.ru_utime.tv_sec) + microseconds(native.ru_utime.tv_usec),
+            .kernel_cpu = seconds(native.ru_stime.tv_sec) + microseconds(native.ru_stime.tv_usec),
+            .peak_resident_bytes = static_cast<std::uint64_t>(native.ru_maxrss) * 1024,
+            .read_operations = static_cast<std::uint64_t>(native.ru_inblock),
+            .write_operations = static_cast<std::uint64_t>(native.ru_oublock),
+            .read_bytes = {}, .write_bytes = {}
+        };
+        usage = process_usage{.child = child, .group = {}, .active_group_processes = {},
+                              .elapsed = clock::now() - *usage_start};
+    }
+
+    int observe_exit(siginfo_t& info) const noexcept {
+        int rc;
+        do { rc = ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT); }
+        while (rc < 0 && errno == EINTR);
+        return rc < 0 ? errno : 0;
+    }
+
+    int signal_group(int signal) const noexcept {
+        if (!grouped || status || pid <= 1) return 0;
+        if (pid == ::getpgrp()) return EPERM;
+        if (::kill(-pid, signal) == 0 || errno == ESRCH) return 0;
+        return errno;
+    }
+
+    int signal_owned(int signal) noexcept {
+        if (grouped && !status) {
+            siginfo_t info{};
+            if (const int rc = observe_exit(info)) return rc;
+        }
+        const int group_error = signal_group(signal);
+        const int child_error = !grouped || ::getpgid(pid) != pid || group_error
+            ? send_signal(signal) : 0;
+        return group_error ? group_error : child_error;
+    }
+
+    int send_signal(int signal) noexcept {
         if (pid <= 0 || status) return 0;
 #ifdef SYS_pidfd_send_signal
         if (pidfd.value >= 0) {
-            if (::syscall(SYS_pidfd_send_signal, pidfd.value, SIGKILL, nullptr, 0) == 0)
+            if (::syscall(SYS_pidfd_send_signal, pidfd.value, signal, nullptr, 0) == 0)
                 return 0;
             if (errno != ENOSYS) return errno == ESRCH ? 0 : errno;
         }
 #endif
-        if (::kill(pid, SIGKILL) == 0 || errno == ESRCH) return 0;
+        if (::kill(pid, signal) == 0 || errno == ESRCH) return 0;
         return errno;
     }
 
@@ -114,7 +176,12 @@ struct process_state {
         if (pid <= 0 || status) return;
         // An external SIGCHLD handler must not reap children owned by this lib.
         // A failed kill must not turn a destructor into an infinite wait.
-        const int kill_error = send_kill();
+        if (grouped) {
+            siginfo_t info{};
+            if (observe_exit(info) != 0) return;
+            signal_group(SIGKILL);
+        }
+        const int kill_error = send_signal(SIGKILL);
         int native_status = 0;
         pid_t waited;
         do { waited = ::waitpid(pid, &native_status, kill_error ? WNOHANG : 0); }
@@ -272,10 +339,23 @@ result<std::filesystem::path> working_directory(const command& cmd) {
     return base;
 }
 
+int executable_access(const std::filesystem::path& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) < 0) return errno;
+    if (!S_ISREG(st.st_mode)) return EACCES;
+    return ::faccessat(AT_FDCWD, path.c_str(), X_OK, AT_EACCESS) == 0 ? 0 : errno;
+}
+
 result<std::filesystem::path> resolve_program(const command& cmd,
-        const std::filesystem::path& cwd, const environment_map& env) {
-    if (cmd.program.is_absolute()) return cmd.program;
-    if (cmd.program.has_parent_path() || !cmd.search_path) return cwd / cmd.program;
+        const std::filesystem::path& cwd, const environment_map& env, bool verify_explicit = false) {
+    if (cmd.program.is_absolute() || cmd.program.has_parent_path() || !cmd.search_path) {
+        auto candidate = cmd.program.is_absolute() ? cmd.program : cwd / cmd.program;
+        if (verify_explicit) {
+            if (const int rc = executable_access(candidate))
+                return std::unexpected(native_error("resolve explicit executable", rc));
+        }
+        return candidate;
+    }
     const auto entry = env.find("PATH");
     if (entry == env.end())
         return std::unexpected(native_error("PATH is absent from child environment", ENOENT));
@@ -287,18 +367,28 @@ result<std::filesystem::path> resolve_program(const command& cmd,
         std::filesystem::path candidate = dir.empty() ? cwd : std::filesystem::path(dir);
         if (!candidate.is_absolute()) candidate = cwd / candidate;
         candidate /= cmd.program;
-        struct stat st{};
-        if (::stat(candidate.c_str(), &st) == 0) {
-            if (S_ISREG(st.st_mode) && ::faccessat(AT_FDCWD, candidate.c_str(), X_OK, AT_EACCESS) == 0)
-                return candidate;
-            denied = true;
-        } else if (errno == EACCES) denied = true;
-        else if (errno != ENOENT && errno != ENOTDIR)
-            return std::unexpected(native_error("resolve executable"));
+        const int rc = executable_access(candidate);
+        if (!rc) return candidate;
+        if (rc == EACCES || rc == EPERM) denied = true;
+        else if (rc != ENOENT && rc != ENOTDIR)
+            return std::unexpected(native_error("resolve executable", rc));
         if (split == std::string_view::npos) break;
         path.remove_prefix(split + 1);
     }
     return std::unexpected(native_error("resolve executable in child PATH", denied ? EACCES : ENOENT));
+}
+
+struct spawn_attributes {
+    posix_spawnattr_t value{};
+    int init_error = ::posix_spawnattr_init(&value);
+    ~spawn_attributes() { if (!init_error) ::posix_spawnattr_destroy(&value); }
+};
+
+int resize_terminal(int fd, unsigned columns, unsigned rows) {
+    winsize size{};
+    size.ws_col = static_cast<unsigned short>(columns);
+    size.ws_row = static_cast<unsigned short>(rows);
+    return ::ioctl(fd, TIOCSWINSZ, &size);
 }
 
 struct file_actions {
@@ -306,6 +396,59 @@ struct file_actions {
     int init_error = ::posix_spawn_file_actions_init(&value);
     ~file_actions() { if (!init_error) ::posix_spawn_file_actions_destroy(&value); }
 };
+
+result<std::array<unique_fd, 2>> blocking_pipe() {
+    int raw[2];
+    if (::pipe2(raw, O_CLOEXEC) != 0) return std::unexpected(native_error("pipe2"));
+    unique_fd read_end(raw[0]), write_end(raw[1]);
+    auto reader = above_stdio(std::move(read_end));
+    if (!reader) return std::unexpected(std::move(reader.error()));
+    auto writer = above_stdio(std::move(write_end));
+    if (!writer) return std::unexpected(std::move(writer.error()));
+    return std::array{std::move(*reader), std::move(*writer)};
+}
+
+struct staged_descriptor {
+    unique_fd source;
+    int target;
+};
+
+result<std::vector<staged_descriptor>> stage_descriptors(const command& cmd) {
+    auto mappings = cmd.extra_descriptors;
+    std::ranges::sort(mappings, {}, &descriptor_mapping::target);
+    int last = 2;
+    for (const auto& mapping : mappings) {
+        if (mapping.target <= last || mapping.target == INT_MAX)
+            return std::unexpected(invalid("duplicate or invalid child descriptor"));
+        if (::fcntl(mapping.source, F_GETFD) < 0)
+            return std::unexpected(native_error("validate mapped descriptor"));
+        last = mapping.target;
+    }
+    std::vector<staged_descriptor> staged;
+    staged.reserve(mappings.size());
+    for (const auto& mapping : mappings) {
+        const int copy = ::fcntl(mapping.source, F_DUPFD_CLOEXEC, last + 1);
+        if (copy < 0) return std::unexpected(native_error("stage mapped descriptor"));
+        staged.push_back({unique_fd(copy), mapping.target});
+    }
+    return staged;
+}
+
+int map_descriptors(file_actions& actions, std::span<const staged_descriptor> staged) {
+    // Close every gap independent of what the parent's descriptor table
+    // contained when spawn began. The staged sources sit above every target.
+    int next = 3;
+    for (const auto& entry : staged) {
+        while (next < entry.target) {
+            if (const int rc = ::posix_spawn_file_actions_addclose(&actions.value, next++))
+                return rc;
+        }
+        if (const int rc = ::posix_spawn_file_actions_adddup2(&actions.value, entry.source.value, entry.target))
+            return rc;
+        next = entry.target + 1;
+    }
+    return ::posix_spawn_file_actions_addclosefrom_np(&actions.value, next);
+}
 
 struct redirection {
     unique_fd child;
@@ -325,16 +468,18 @@ result<redirection> prepare_redirect(const redirect& r, int target,
         result.child = unique_fd(copy);
         return result;
     }
+    if (r.kind == redirect_kind::native) {
+        const int copy = ::fcntl(r.handle, F_DUPFD_CLOEXEC, 3);
+        if (copy < 0) return std::unexpected(native_error("duplicate native standard stream"));
+        result.child = unique_fd(copy);
+        return result;
+    }
     if (r.kind == redirect_kind::pipe) {
-        int raw[2];
-        if (::pipe2(raw, O_CLOEXEC) != 0) return std::unexpected(native_error("pipe2"));
-        unique_fd read_end(raw[0]), write_end(raw[1]);
-        auto read_high = above_stdio(std::move(read_end));
-        if (!read_high) return std::unexpected(read_high.error());
-        auto write_high = above_stdio(std::move(write_end));
-        if (!write_high) return std::unexpected(write_high.error());
-        unique_fd parent = target == STDIN_FILENO ? std::move(*write_high) : std::move(*read_high);
-        result.child = target == STDIN_FILENO ? std::move(*read_high) : std::move(*write_high);
+        auto ends = blocking_pipe();
+        if (!ends) return std::unexpected(std::move(ends.error()));
+        const bool input = target == STDIN_FILENO;
+        unique_fd parent = std::move((*ends)[input ? 1 : 0]);
+        result.child = std::move((*ends)[input ? 0 : 1]);
         const int flags = ::fcntl(parent.value, F_GETFL);
         if (flags < 0 || ::fcntl(parent.value, F_SETFL, flags | O_NONBLOCK) < 0)
             return std::unexpected(native_error("fcntl(O_NONBLOCK)"));
@@ -365,6 +510,20 @@ pipe_reader::~pipe_reader() = default;
 pipe_reader::pipe_reader(pipe_reader&&) noexcept = default;
 pipe_reader& pipe_reader::operator=(pipe_reader&&) noexcept = default;
 bool pipe_reader::valid() const noexcept { return state_ && state_->handle.value >= 0; }
+native_handle_type pipe_reader::native_handle() const noexcept {
+    return valid() ? state_->handle.value : invalid_native_handle;
+}
+native_handle_type pipe_reader::release() noexcept {
+    if (!valid()) return invalid_native_handle;
+    const auto handle = std::exchange(state_->handle.value, -1);
+    state_.reset();
+    return handle;
+}
+result<pipe_reader> pipe_reader::adopt(native_handle_type handle) {
+    auto state = detail::adopt_pipe(detail::unique_fd(handle), O_RDONLY);
+    if (!state) return std::unexpected(std::move(state.error()));
+    return pipe_reader(std::move(*state));
+}
 void pipe_reader::close() noexcept { state_.reset(); }
 
 result<std::size_t> pipe_reader::read_some(std::span<std::byte> buffer,
@@ -384,7 +543,11 @@ result<std::size_t> pipe_reader::read_some(std::span<std::byte> buffer,
         const auto amount = std::min(buffer.size(), static_cast<std::size_t>(SSIZE_MAX));
         const auto n = ::read(state_->handle.value, buffer.data(), amount);
         if (n > 0) return static_cast<std::size_t>(n);
-        if (n == 0) { state_->eof = true; state_->handle.reset(); return 0; }
+        if (n == 0 || (n < 0 && state_->terminal && errno == EIO)) {
+            state_->eof = true;
+            state_->handle.reset();
+            return 0;
+        }
         if (errno == EINTR) {
             if (until && detail::clock::now() >= *until)
                 return std::unexpected(error{std::make_error_code(std::errc::timed_out), "read pipe"});
@@ -403,6 +566,20 @@ pipe_writer::~pipe_writer() = default;
 pipe_writer::pipe_writer(pipe_writer&&) noexcept = default;
 pipe_writer& pipe_writer::operator=(pipe_writer&&) noexcept = default;
 bool pipe_writer::valid() const noexcept { return state_ && state_->handle.value >= 0; }
+native_handle_type pipe_writer::native_handle() const noexcept {
+    return valid() ? state_->handle.value : invalid_native_handle;
+}
+native_handle_type pipe_writer::release() noexcept {
+    if (!valid()) return invalid_native_handle;
+    const auto handle = std::exchange(state_->handle.value, -1);
+    state_.reset();
+    return handle;
+}
+result<pipe_writer> pipe_writer::adopt(native_handle_type handle) {
+    auto state = detail::adopt_pipe(detail::unique_fd(handle), O_WRONLY);
+    if (!state) return std::unexpected(std::move(state.error()));
+    return pipe_writer(std::move(*state));
+}
 void pipe_writer::close() noexcept { state_.reset(); }
 
 result<std::size_t> pipe_writer::write_some(std::span<const std::byte> buffer,
@@ -451,8 +628,36 @@ process& process::operator=(process&& other) noexcept {
 }
 bool process::valid() const noexcept { return state_ && state_->pid > 0; }
 std::uint64_t process::id() const noexcept { return valid() ? static_cast<std::uint64_t>(state_->pid) : 0; }
+native_handle_type process::native_handle() const noexcept {
+    return valid() ? state_->pidfd.value : invalid_native_handle;
+}
 
-result<process> process::spawn(const command& cmd) {
+result<native_pipe> native_pipe::create() {
+    auto ends = detail::blocking_pipe();
+    if (!ends) return std::unexpected(std::move(ends.error()));
+    return native_pipe(std::exchange((*ends)[0].value, -1), std::exchange((*ends)[1].value, -1));
+}
+
+void native_pipe::close_read() noexcept { detail::unique_fd fd(std::exchange(read_, -1)); }
+void native_pipe::close_write() noexcept { detail::unique_fd fd(std::exchange(write_, -1)); }
+
+result<std::filesystem::path> which(const std::filesystem::path& program, const which_options& options) {
+    const command cmd{.program = program, .cwd = options.cwd, .env = options.env,
+                      .search_path = options.search_path};
+    if (auto validated = detail::validate(cmd); !validated)
+        return std::unexpected(std::move(validated.error()));
+    auto cwd = detail::working_directory(cmd);
+    if (!cwd) return std::unexpected(std::move(cwd.error()));
+    return detail::resolve_program(cmd, *cwd, detail::effective_environment(cmd.env), true);
+}
+
+result<void> detail::terminal_access::resize(process& child, unsigned columns, unsigned rows) {
+    if (detail::resize_terminal(child.stdin_pipe().native_handle(), columns, rows) < 0)
+        return std::unexpected(detail::native_error("TIOCSWINSZ"));
+    return {};
+}
+
+result<process> process::spawn_impl(const command& cmd, const detail::terminal_settings* terminal) {
     auto valid_command = detail::validate(cmd);
     if (!valid_command) return std::unexpected(valid_command.error());
     const auto env = detail::effective_environment(cmd.env);
@@ -480,25 +685,79 @@ result<process> process::spawn(const command& cmd) {
     int rc = ::posix_spawn_file_actions_addchdir_np(&actions.value, cwd->c_str());
     if (rc) return std::unexpected(detail::native_error("posix_spawn_file_actions_addchdir_np", rc));
 
+    for (const auto* spec : {&cmd.in, &cmd.out, &cmd.err}) {
+        if (spec->kind == redirect_kind::native && ::fcntl(spec->handle, F_GETFD) < 0)
+            return std::unexpected(detail::native_error("validate native standard stream"));
+    }
+    auto staged = detail::stage_descriptors(cmd);
+    if (!staged) return std::unexpected(std::move(staged.error()));
+
     std::array<detail::redirection, 3> redirects;
     const std::array<const redirect*, 3> requests{&cmd.in, &cmd.out, &cmd.err};
-    for (int target = 0; target < 3; ++target) {
-        auto prepared = detail::prepare_redirect(*requests[target], target, *cwd);
-        if (!prepared) return std::unexpected(prepared.error());
-        redirects[target] = std::move(*prepared);
-        if (requests[target]->kind == redirect_kind::stdout_stream)
-            rc = ::posix_spawn_file_actions_adddup2(&actions.value, STDOUT_FILENO, STDERR_FILENO);
-        else if (redirects[target].child.value >= 0)
-            rc = ::posix_spawn_file_actions_adddup2(&actions.value, redirects[target].child.value, target);
-        else rc = 0;
-        if (rc) return std::unexpected(detail::native_error("posix_spawn_file_actions_adddup2", rc));
+    std::array<char, 256> slave{};
+    if (terminal) {
+        detail::unique_fd master(::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC));
+        if (master.value < 0) return std::unexpected(detail::native_error("posix_openpt"));
+        auto elevated = detail::above_stdio(std::move(master));
+        if (!elevated) return std::unexpected(std::move(elevated.error()));
+        master = std::move(*elevated);
+        if (::grantpt(master.value) < 0 || ::unlockpt(master.value) < 0)
+            return std::unexpected(detail::native_error("unlock PTY"));
+        rc = ::ptsname_r(master.value, slave.data(), slave.size());
+        if (rc) return std::unexpected(detail::native_error("ptsname_r", rc));
+        if (detail::resize_terminal(master.value, terminal->columns, terminal->rows) < 0)
+            return std::unexpected(detail::native_error("initial TIOCSWINSZ"));
+        if (terminal->raw) {
+            termios mode{};
+            if (::tcgetattr(master.value, &mode) < 0)
+                return std::unexpected(detail::native_error("tcgetattr PTY"));
+            ::cfmakeraw(&mode);
+            if (::tcsetattr(master.value, TCSANOW, &mode) < 0)
+                return std::unexpected(detail::native_error("tcsetattr PTY"));
+        }
+        const int reader = ::fcntl(master.value, F_DUPFD_CLOEXEC, 3);
+        if (reader < 0) return std::unexpected(detail::native_error("duplicate PTY master"));
+        detail::unique_fd master_reader(reader);
+        redirects[0].parent = std::make_unique<detail::pipe_state>(std::move(master));
+        redirects[1].parent = std::make_unique<detail::pipe_state>(std::move(master_reader));
+        redirects[1].parent->terminal = true;
+        // In the new session, opening the slave without O_NOCTTY acquires
+        // it as the controlling terminal before the executable starts.
+        rc = ::posix_spawn_file_actions_addopen(&actions.value, 0, slave.data(), O_RDWR, 0);
+        if (!rc) rc = ::posix_spawn_file_actions_adddup2(&actions.value, 0, 1);
+        if (!rc) rc = ::posix_spawn_file_actions_adddup2(&actions.value, 0, 2);
+        if (rc) return std::unexpected(detail::native_error("configure PTY file actions", rc));
+    } else {
+        for (int target = 0; target < 3; ++target) {
+            auto prepared = detail::prepare_redirect(*requests[target], target, *cwd);
+            if (!prepared) return std::unexpected(prepared.error());
+            redirects[target] = std::move(*prepared);
+            if (requests[target]->kind == redirect_kind::stdout_stream)
+                rc = ::posix_spawn_file_actions_adddup2(&actions.value, STDOUT_FILENO, STDERR_FILENO);
+            else if (redirects[target].child.value >= 0)
+                rc = ::posix_spawn_file_actions_adddup2(&actions.value, redirects[target].child.value, target);
+            else rc = 0;
+            if (rc) return std::unexpected(detail::native_error("posix_spawn_file_actions_adddup2", rc));
+        }
     }
-    rc = ::posix_spawn_file_actions_addclosefrom_np(&actions.value, 3);
-    if (rc) return std::unexpected(detail::native_error("posix_spawn_file_actions_addclosefrom_np", rc));
+    rc = detail::map_descriptors(actions, *staged);
+    if (rc) return std::unexpected(detail::native_error("configure descriptor file actions", rc));
 
     process child;
     child.state_ = std::make_unique<detail::process_state>();
-    rc = ::posix_spawn(&child.state_->pid, executable->c_str(), &actions.value, nullptr,
+    std::optional<detail::spawn_attributes> attributes;
+    if (terminal || cmd.process_group == group::new_group) {
+        attributes.emplace();
+        rc = attributes->init_error;
+        if (!rc && !terminal) rc = ::posix_spawnattr_setpgroup(&attributes->value, 0);
+        if (!rc) rc = ::posix_spawnattr_setflags(&attributes->value,
+            terminal ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP);
+        if (rc) return std::unexpected(detail::native_error("configure spawn process group", rc));
+        child.state_->grouped = cmd.process_group == group::new_group;
+    }
+    if (cmd.collect_usage) child.state_->usage_start = detail::clock::now();
+    rc = ::posix_spawn(&child.state_->pid, executable->c_str(), &actions.value,
+                       attributes ? &attributes->value : nullptr,
                        argv.data(), envp.data());
     if (rc) {
         child.state_->pid = -1;
@@ -517,14 +776,33 @@ result<process> process::spawn(const command& cmd) {
     return child;
 }
 
+std::optional<process_usage> process::usage() const noexcept {
+    return state_ ? state_->usage : std::nullopt;
+}
+
 result<std::optional<exit_status>> process::try_wait() {
     if (!valid()) return std::unexpected(detail::native_error("wait invalid process", ECHILD));
     if (state_->status) return state_->status;
+    if (state_->grouped) {
+        // Keep the leader waitable until group signaling completes, so its
+        // numeric ID cannot be recycled into an unrelated group.
+        siginfo_t info{};
+        if (const int rc = state_->observe_exit(info))
+            return std::unexpected(detail::native_error("waitid process group leader", rc));
+        if (!info.si_pid) return std::optional<exit_status>{};
+        if (const int rc = state_->signal_group(SIGKILL))
+            return std::unexpected(detail::native_error("close process group", rc));
+    }
     int status;
     pid_t pid;
-    do { pid = ::waitpid(state_->pid, &status, WNOHANG); } while (pid < 0 && errno == EINTR);
-    if (pid < 0) return std::unexpected(detail::native_error("waitpid"));
+    rusage native{};
+    do {
+        pid = state_->usage_start ? ::wait4(state_->pid, &status, WNOHANG, &native)
+                                  : ::waitpid(state_->pid, &status, WNOHANG);
+    } while (pid < 0 && errno == EINTR);
+    if (pid < 0) return std::unexpected(detail::native_error(state_->usage_start ? "wait4" : "waitpid"));
     if (pid == 0) return std::optional<exit_status>{};
+    if (state_->usage_start) state_->record_usage(native);
     state_->status = detail::decode_status(status);
     state_->pidfd.reset();
     return state_->status;
@@ -554,14 +832,28 @@ result<exit_status> process::wait(std::optional<milliseconds> timeout, std::stop
     }
 }
 
-result<void> process::terminate() {
-    if (!valid()) return std::unexpected(detail::native_error("terminate invalid process", ECHILD));
-    const int rc = state_->send_kill();
-    if (rc) return std::unexpected(detail::native_error("kill direct child", rc));
+result<void> process::interrupt() {
+    if (!valid()) return std::unexpected(detail::native_error("interrupt invalid process", ECHILD));
+    const int rc = state_->signal_owned(SIGINT);
+    if (rc) return std::unexpected(detail::native_error("interrupt child or group", rc));
     return {};
 }
 
-result<completion> process::communicate(const io_options& options) {
+result<void> process::request_exit() {
+    if (!valid()) return std::unexpected(detail::native_error("request_exit invalid process", ECHILD));
+    const int rc = state_->signal_owned(SIGTERM);
+    if (rc) return std::unexpected(detail::native_error("request exit of child or group", rc));
+    return {};
+}
+
+result<void> process::terminate() {
+    if (!valid()) return std::unexpected(detail::native_error("terminate invalid process", ECHILD));
+    const int rc = state_->signal_owned(SIGKILL);
+    if (rc) return std::unexpected(detail::native_error("kill child or group", rc));
+    return {};
+}
+
+result<completion> process::pump(const io_options& options, const shutdown_options* shutdown) {
     if (!valid()) return std::unexpected(detail::native_error("communicate invalid process", ECHILD));
     if (options.buffer_size == 0 || options.buffer_size > static_cast<std::size_t>(SSIZE_MAX))
         return std::unexpected(detail::invalid("buffer_size must be in [1, SSIZE_MAX]"));
@@ -572,14 +864,15 @@ result<completion> process::communicate(const io_options& options) {
 
     try {
         completion result;
-        const auto until = detail::after(options.timeout);
+        auto until = detail::after(shutdown ? std::optional(shutdown->grace_period) : options.timeout);
+        bool requested_exit = false;
         detail::deadline drain_until;
         std::vector<std::byte> buffer(options.buffer_size);
         detail::stop_registration cancel;
         auto attached = cancel.attach(options.stop);
         if (!attached) return std::unexpected(attached.error());
         std::size_t input_position = 0;
-        if (options.input.empty()) input_.close();
+        if (options.input.empty() && (!shutdown || shutdown->close_stdin)) input_.close();
 
         auto fail_io = [&](error failure) {
             if (result.reason == completion_reason::exited) result.reason = completion_reason::io_error;
@@ -622,6 +915,7 @@ result<completion> process::communicate(const io_options& options) {
         };
 
         auto abort_pump = [&]() -> cxxproc::result<completion> {
+            if (shutdown) return std::unexpected(std::move(*result.failure));
             if (input_position < options.input.size()) result.stdin_closed_early = true;
             input_.close();
             auto killed = terminate();
@@ -664,7 +958,24 @@ result<completion> process::communicate(const io_options& options) {
                 result.reason = completion_reason::cancelled;
                 return abort_pump();
             }
-            if (until && detail::clock::now() >= *until) {
+            if (shutdown && *status) until.reset();
+            if (shutdown && until && detail::clock::now() >= *until) {
+                if (!requested_exit) {
+                    auto requested = request_exit();
+                    if (!requested && requested.error().code != std::errc::operation_not_supported)
+                        return std::unexpected(std::move(requested.error()));
+                    requested_exit = true;
+                    until = detail::after(shutdown->terminate_after);
+                } else {
+                    if (!shutdown->force)
+                        return std::unexpected(error{std::make_error_code(std::errc::timed_out), "shutdown"});
+                    auto killed = terminate();
+                    if (!killed) return std::unexpected(std::move(killed.error()));
+                    until.reset();
+                }
+                continue;
+            }
+            if (!shutdown && until && detail::clock::now() >= *until) {
                 result.reason = completion_reason::timed_out;
                 return abort_pump();
             }
@@ -673,7 +984,7 @@ result<completion> process::communicate(const io_options& options) {
             // the other channel, cancellation, or deadlines.
             drain_outputs(4);
             if (result.reason != completion_reason::exited) return abort_pump();
-            if (input_.valid()) {
+            if (!shutdown && input_.valid()) {
                 const auto remaining = options.input.size() - input_position;
                 const auto amount = std::min(remaining, buffer.size());
                 const auto n = detail::write_without_sigpipe(input_.state_->handle.value,
@@ -700,7 +1011,7 @@ result<completion> process::communicate(const io_options& options) {
             detail::deadline next = until;
             if (drain_until && (!next || *drain_until < *next)) next = drain_until;
             std::array<pollfd, 5> fds{{
-                {input_.valid() ? input_.state_->handle.value : -1, POLLOUT, 0},
+                {!shutdown && input_.valid() ? input_.state_->handle.value : -1, POLLOUT, 0},
                 {output_.valid() ? output_.state_->handle.value : -1, POLLIN, 0},
                 {error_.valid() ? error_.state_->handle.value : -1, POLLIN, 0},
                 {state_->status ? -1 : state_->pidfd.value, POLLIN, 0},
@@ -719,8 +1030,10 @@ result<completion> process::communicate(const io_options& options) {
             }
         }
     } catch (...) {
-        input_.close(); output_.close(); error_.close();
-        state_->cleanup();
+        if (!shutdown) {
+            input_.close(); output_.close(); error_.close();
+            state_->cleanup();
+        }
         throw;
     }
 }

@@ -20,7 +20,13 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <signal.h>
@@ -177,6 +183,109 @@ int main(int argc, char** argv) {
         c.search_path = false;
         require(must(cxxproc::run(c)).success(), "explicit relative executable");
     });
+    test("which shares cwd, child PATH and explicit resolution with spawn", [] {
+        const auto name = fixture.filename();
+        cxxproc::which_options options{.cwd = fixture.parent_path(),
+                                       .env = {.inherit = false, .changes = {{"PATH", ""}}}};
+        require(fs::equivalent(must(cxxproc::which(name, options)), fixture), "empty PATH entry");
+#ifdef _WIN32
+        require(fs::equivalent(must(cxxproc::which(name.stem(), options)), fixture), "exe suffix");
+#endif
+        options.env.changes.emplace_back("PATH", std::nullopt);
+        auto absent = cxxproc::which(name, options);
+        require(!absent && absent.error().code == std::errc::no_such_file_or_directory, "unset PATH");
+        require(fs::equivalent(must(cxxproc::which(fs::path(".") / name, options)), fixture),
+                "explicit relative path");
+        options.search_path = false;
+        const auto found = must(cxxproc::which(name, options));
+        require(fs::equivalent(found, fixture) && must(cxxproc::run({.program = found, .args = {"exit", "0"}})).success(),
+                "resolved executable does not spawn");
+        const auto missing = cxxproc::which(temporary / "absent.exe", options);
+        require(!missing && missing.error().code == std::errc::no_such_file_or_directory,
+                "missing explicit executable");
+    });
+    test("which distinguishes unusable and absent candidates", [] {
+        const auto name = fixture.filename();
+        const auto denied_path = temporary / name;
+#ifdef _WIN32
+        fs::create_directory(denied_path);
+#else
+        std::ofstream denied_file(denied_path);
+        denied_file.close();
+        fs::permissions(denied_path, fs::perms::owner_read, fs::perm_options::replace);
+#endif
+        cxxproc::which_options options{.cwd = temporary,
+                                       .env = {.inherit = false, .changes = {{"PATH", ""}}}};
+        const auto denied = cxxproc::which(name, options);
+        require(!denied && denied.error().code == std::errc::permission_denied,
+                "unusable candidate reported as absent");
+#ifdef _WIN32
+        constexpr char separator = ';';
+#else
+        constexpr char separator = ':';
+#endif
+        options.env.changes.front().second = separator + fixture.parent_path().string();
+        require(fs::equivalent(must(cxxproc::which(name, options)), fixture), "search did not skip unusable candidate");
+        fs::remove(denied_path);
+    });
+#ifdef _WIN32
+    test("additional handle is duplicated and made available to the child", [] {
+        auto link = must(cxxproc::native_pipe::create());
+        auto spec = cmd({"extra_channel", "CXXPROC_TEST_HANDLE"});
+        spec.env = {.inherit = false};
+        spec.extra_handles.push_back({link.write_handle(), "CXXPROC_TEST_HANDLE"});
+        auto child = must(cxxproc::spawn(spec));
+        DWORD flags = 0;
+        require(GetHandleInformation(link.write_handle(), &flags) && !(flags & HANDLE_FLAG_INHERIT),
+                "original handle must remain non-inheritable");
+        link.close_write();
+        require(must(child.wait(2s)).success(), "child could not use inherited handle");
+        char byte = 0;
+        DWORD read = 0;
+        require(ReadFile(link.read_handle(), &byte, 1, &read, nullptr) && read == 1 && byte == 'X',
+                "extra handle data");
+        spec.extra_handles = {{link.read_handle(), "KEY"}, {link.read_handle(), "key"}};
+        const auto duplicate = cxxproc::spawn(spec);
+        require(!duplicate && duplicate.error().code == std::errc::invalid_argument,
+                "case-insensitive handle name collision");
+    });
+#endif
+    test("resource usage is opt-in and cached with the exit status", [] {
+        require(!must(cxxproc::run(cmd({"exit", "0"}))).usage, "default should not sample usage");
+        auto spec = cmd({"flood", "65536"});
+        spec.collect_usage = true;
+        auto child = must(cxxproc::spawn(spec));
+        require(!child.usage(), "usage sampled before observing the exit");
+        const auto completed = must(child.communicate({.timeout = 3s}));
+        require(completed.success() && completed.usage && completed.usage->elapsed.count() > 0,
+                "completion missing process timing");
+        const auto cached = child.usage();
+        require(cached && cached->elapsed == completed.usage->elapsed && !cached->group,
+                "usage was not cached or unexpectedly included a group");
+        require(cached->child.user_cpu && cached->child.kernel_cpu, "missing CPU observations");
+#ifndef _WIN32
+        require(cached->child.peak_resident_bytes && *cached->child.peak_resident_bytes > 0,
+                "Linux peak RSS was not reported");
+        require(cached->child.read_operations && cached->child.write_operations && !cached->child.read_bytes,
+                "Linux block operation accounting");
+#endif
+        const auto waited = must(child.wait(0ms));
+        require(waited.success() && child.usage()->elapsed == cached->elapsed, "cached sample changed after wait");
+    });
+    test("group accounting is distinct from the leader's usage", [] {
+        auto spec = cmd({"group_descendant", "1"});
+        spec.process_group = cxxproc::group::new_group;
+        spec.collect_usage = true;
+        const auto completed = must(cxxproc::run(spec, {.timeout = 3s}));
+        require(completed.success() && completed.usage && completed.usage->child.user_cpu, "leader accounting");
+#ifdef _WIN32
+        require(completed.usage->group && completed.usage->active_group_processes, "job accounting unavailable");
+        require(*completed.usage->active_group_processes > 0, "no live job member at accounting snapshot");
+#else
+        require(!completed.usage->group && !completed.usage->active_group_processes,
+                "Linux group totals must be unavailable");
+#endif
+    });
     test("capture limit preserves draining and counters", [] {
         constexpr std::size_t size = 1024 * 1024;
         auto r = must(cxxproc::run(cmd({"flood", std::to_string(size)}), {.timeout=5s, .max_capture_bytes=1234}));
@@ -295,6 +404,103 @@ int main(int argc, char** argv) {
         child.close_stdin();
         require(must(child.wait(1s)).success(), "interactive exit");
         require(must(child.stdout_pipe().read_some(data, 1s)) == 0, "EOF after close");
+    });
+    test("released endpoints can be adopted and used after transfer", [] {
+        auto child = must(cxxproc::spawn(cmd({"echo"})));
+#ifdef _WIN32
+        require(child.native_handle() != cxxproc::invalid_native_handle, "process handle");
+#endif
+        const auto input_handle = child.stdin_pipe().native_handle();
+        auto writer = must(cxxproc::pipe_writer::adopt(child.stdin_pipe().release()));
+        auto reader = must(cxxproc::pipe_reader::adopt(child.stdout_pipe().release()));
+        require(writer.native_handle() == input_handle, "adopted original input handle");
+        require(!child.stdin_pipe().valid() && !child.stdout_pipe().valid(), "old owners invalid");
+        must(writer.write_all("x", 1s));
+        writer.close();
+        std::byte byte{};
+        require(must(reader.read_some(std::span(&byte, 1), 1s)) == 1 &&
+                byte == std::byte{'x'}, "adopted endpoints exchanged data");
+        require(must(reader.read_some(std::span(&byte, 1), 1s)) == 0, "EOF through adopted reader");
+        require(must(child.wait(1s)).success(), "echo exit");
+    });
+    test("shutdown sends EOF and drains both saturated outputs", [] {
+        constexpr std::size_t bytes = 1024 * 1024;
+        auto child = must(cxxproc::spawn(cmd({"duplex", std::to_string(bytes)})));
+        auto stopped = must(child.shutdown({.grace_period = 3s}));
+        require(stopped.success() && stopped.stdout_bytes == bytes && stopped.stderr_bytes == bytes,
+                "shutdown did not drain both streams before the child read EOF");
+    });
+    test("shutdown preserves the child on timeout unless force is enabled", [] {
+        auto child = must(cxxproc::spawn(cmd({"ignore_exit", "10000"})));
+        std::array<std::byte, 6> ready{};
+        std::span<std::byte> rest = ready;
+        while (!rest.empty()) {
+            const auto count = must(child.stdout_pipe().read_some(rest, 2s));
+            require(count != 0, "fixture exited before ready");
+            rest = rest.subspan(count);
+        }
+        auto timeout = child.shutdown({.close_stdin = false, .grace_period = 0ms, .terminate_after = 10ms});
+        require(!timeout && timeout.error().code == std::errc::timed_out, "shutdown timeout");
+        require(child.stdin_pipe().valid() && !must(child.try_wait()), "shutdown changed ownership");
+#ifdef _WIN32
+        auto unsupported = child.interrupt();
+        require(!unsupported && unsupported.error().code == std::errc::operation_not_supported,
+                "console interrupt must report unsupported");
+#endif
+        auto forced = must(child.shutdown({.grace_period = 0ms, .terminate_after = 10ms, .force = true}));
+        require(!forced.status.success() && must(child.try_wait()).has_value(), "forced child not reaped");
+#ifndef _WIN32
+        require(forced.status.signal == SIGKILL, "forced shutdown did not use SIGKILL");
+#endif
+    });
+#ifndef _WIN32
+    test("cooperative requests use SIGTERM and interrupt uses SIGINT", [] {
+        auto exiting = must(cxxproc::spawn(cmd({"sleep", "10000"})));
+        auto stopped = must(exiting.shutdown({.close_stdin = false, .grace_period = 0ms, .terminate_after = 2s}));
+        require(stopped.status.signal == SIGTERM, "shutdown did not use SIGTERM");
+        auto interrupted = must(cxxproc::spawn(cmd({"sleep", "10000"})));
+        must(interrupted.interrupt());
+        require(must(interrupted.wait(2s)).signal == SIGINT, "interrupt did not use SIGINT");
+    });
+#endif
+    test("owned group closes descendant pipes when leader exits", [] {
+        auto spec = cmd({"group_descendant", "1"});
+        spec.process_group = cxxproc::group::new_group;
+        auto stopped = must(cxxproc::run(spec, {.timeout = 3s, .post_exit_drain_timeout = 1s}));
+        require(stopped.success() && !stopped.output_incomplete, "descendant kept process group output open");
+    });
+    test("group destruction and forced shutdown close descendant pipes", [] {
+        for (bool force : {false, true}) {
+            cxxproc::pipe_reader output;
+            {
+                auto spec = cmd({"group_descendant"});
+                spec.process_group = cxxproc::group::new_group;
+                auto child = must(cxxproc::spawn(spec));
+#ifndef _WIN32
+                require(::getpgid(static_cast<pid_t>(child.id())) == static_cast<pid_t>(child.id()),
+                        "child is not a group leader");
+#endif
+                output = child.take_stdout();
+                std::array<std::byte, 6> ready{};
+                std::span<std::byte> rest = ready;
+                while (!rest.empty()) {
+                    const auto count = must(output.read_some(rest, 2s));
+                    require(count != 0, "descendant did not start");
+                    rest = rest.subspan(count);
+                }
+                if (force) {
+                    auto stopped = must(child.shutdown({
+                        .close_stdin = false, .grace_period = 0ms, .terminate_after = 20ms, .force = true}));
+                    require(!stopped.status.success(), "live leader unexpectedly exited normally");
+#ifndef _WIN32
+                    require(stopped.status.signal == SIGKILL, "group did not escalate to SIGKILL");
+#endif
+                    require(must(output.read_some(ready, 2s)) == 0, "shutdown left descendant output open");
+                }
+            }
+            std::byte byte{};
+            require(must(output.read_some(std::span(&byte, 1), 2s)) == 0, "destruction left descendant output open");
+        }
     });
     test("write_all validates timeout and handles saturated stdin", [] {
         auto child = must(cxxproc::spawn(cmd({"sleep", "5000"})));

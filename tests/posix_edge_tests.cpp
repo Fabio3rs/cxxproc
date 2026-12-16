@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -20,6 +21,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 import cxxproc;
@@ -109,8 +112,42 @@ cxxproc::process child_with_closed_stdin() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) { std::cerr << "usage: cxxproc_posix_edge_tests /path/to/child\n"; return 2; }
+    if (argc != 2 && argc != 3) { std::cerr << "usage: cxxproc_posix_edge_tests /path/to/child [loopback]\n"; return 2; }
     fixture = std::filesystem::absolute(argv[1]);
+    if (argc == 3) {
+        if (std::string_view(argv[2]) != "loopback") return 2;
+        fd listener(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        if (listener.value < 0 && (errno == EPERM || errno == EACCES)) {
+            std::cout << "Loopback sockets are unavailable in this environment\n";
+            return 77;
+        }
+        test("additional descriptor carries full-duplex TCP loopback", [&listener] {
+            require(listener.value >= 0, "create listener");
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            require(::bind(listener.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
+                    ::listen(listener.value, 1) == 0, "bind loopback");
+            socklen_t size = sizeof(address);
+            require(::getsockname(listener.value, reinterpret_cast<sockaddr*>(&address), &size) == 0, "get port");
+            fd client(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+            require(client.value >= 0 &&
+                    ::connect(client.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
+                    "connect loopback");
+            fd server(::accept4(listener.value, nullptr, nullptr, SOCK_CLOEXEC));
+            require(server.value >= 0, "accept loopback");
+            const int destination = std::max(listener.value, server.value) + 2;
+            auto spec = cmd({"extra_channel", std::to_string(destination), std::to_string(listener.value), "0"});
+            spec.extra_descriptors = {{server.value, destination}};
+            auto child = must(cxxproc::spawn(spec));
+            server.close();
+            require(::send(client.value, "q", 1, MSG_NOSIGNAL) == 1, "send loopback request");
+            require(must(child.wait(std::chrono::seconds(2))).success(), "loopback child failed");
+            require(read_all(client.value) == "r", "loopback reply");
+        });
+        return failed ? 1 : 0;
+    }
+
 
     test("all parent standard descriptors may be closed", [] {
         saved_stdio original;
@@ -193,6 +230,53 @@ int main(int argc, char** argv) {
                 "write left a new pending SIGPIPE");
         child.close_stdin();
         require(must(child.wait()).success(), "closed stdin fixture exit");
+    });
+
+    test("native adoption, borrowing and release preserve pipe ownership", [] {
+        int fds[2];
+        require(::pipe(fds) == 0, "create external pipe");
+        auto reader = cxxproc::pipe_reader::adopt(fds[0]);
+        auto writer = cxxproc::pipe_writer::adopt(fds[1]);
+        require(reader && writer, "adopt external pipe");
+        for (const int fd : fds) {
+            require((::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0, "close-on-exec");
+            require((::fcntl(fd, F_GETFL) & O_NONBLOCK) != 0, "nonblocking");
+        }
+        require(writer->native_handle() == fds[1], "borrow writer");
+        require(::write(writer->native_handle(), "x", 1) == 1, "native write");
+        std::byte byte{};
+        require(must(reader->read_some(std::span(&byte, 1))) == 1 &&
+                byte == std::byte{'x'}, "read native data");
+        const int fd = reader->release();
+        require(fd == fds[0] && !reader->valid(), "transfer reader");
+        reader->close();
+        require(::fcntl(fd, F_GETFD) >= 0, "releasing owner did not close descriptor");
+        auto wrong = cxxproc::pipe_writer::adopt(fd);
+        require(!wrong && ::fcntl(fd, F_GETFD) == -1, "failed adoption closes descriptor");
+    });
+
+    test("additional descriptors support cycles and close unrelated descriptors", [] {
+        int a[2], b[2];
+        require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, a) == 0, "socketpair a");
+        fd parent_a(a[0]), child_a(a[1]);
+        require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, b) == 0, "socketpair b");
+        fd parent_b(b[0]), child_b(b[1]);
+        require(::fcntl(parent_b.value, F_SETFD, 0) == 0, "make unrelated socket inheritable");
+        auto spec = cmd({"extra_channel", std::to_string(child_b.value),
+                         std::to_string(parent_b.value), std::to_string(child_a.value)});
+        spec.extra_descriptors = {{child_a.value, child_b.value}, {child_b.value, child_a.value}};
+        require(::write(parent_a.value, "a", 1) == 1 &&
+                ::write(parent_b.value, "b", 1) == 1, "queue input on both sockets");
+        auto child = must(cxxproc::spawn(spec));
+        child_a.close();
+        child_b.close();
+        require(must(child.wait(std::chrono::seconds(2))).success(), "mapped child failed");
+        require(read_all(parent_a.value) == "b" && read_all(parent_b.value) == "d",
+                "cyclic mapping redirected the wrong stream");
+
+        spec.extra_descriptors = {{parent_a.value, 9}, {parent_b.value, 9}};
+        const auto duplicate = cxxproc::spawn(spec);
+        require(!duplicate && duplicate.error().code == std::errc::invalid_argument, "duplicate target");
     });
 
     std::cout << passed << " passed; " << failed << " failed\n";

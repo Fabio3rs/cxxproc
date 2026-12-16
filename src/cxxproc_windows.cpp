@@ -9,6 +9,7 @@ module;
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <bcrypt.h>
 #ifndef CXXPROC_IMPORT_STD
 #include <algorithm>
@@ -71,6 +72,7 @@ public:
         return value_ && value_ != INVALID_HANDLE_VALUE;
     }
     HANDLE get() const noexcept { return value_; }
+    HANDLE release() noexcept { return std::exchange(value_, nullptr); }
     void reset(HANDLE value = nullptr) noexcept {
         if (*this) CloseHandle(value_);
         value_ = value;
@@ -201,21 +203,38 @@ result<std::filesystem::path> effective_cwd(const command& cmd) {
     return result.lexically_normal();
 }
 
+DWORD executable_access(const std::filesystem::path& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError();
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return ERROR_ACCESS_DENIED;
+    unique_handle file(CreateFileW(path.c_str(), FILE_EXECUTE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr));
+    return file ? ERROR_SUCCESS : GetLastError();
+}
+
 result<std::filesystem::path> resolve_program(const command& cmd,
                                               const std::filesystem::path& cwd,
-                                              const environment_map& env) {
+                                              const environment_map& env, bool verify_explicit = false) {
     if (cmd.program.empty() || path_contains_nul(cmd.program) || drive_relative(cmd.program)
         || cmd.program.native().find(L'"') != std::wstring::npos)
         return std::unexpected(generic_error(std::errc::invalid_argument, "program"));
     auto program = cmd.program;
     if (!program.has_extension()) program += L".exe";
-    if (program.has_parent_path() || program.has_root_path() || !cmd.search_path)
-        return (cwd / program).lexically_normal();
+    if (program.has_parent_path() || program.has_root_path() || !cmd.search_path) {
+        auto candidate = (cwd / program).lexically_normal();
+        if (verify_explicit) {
+            if (const DWORD rc = executable_access(candidate))
+                return std::unexpected(win_error("resolve explicit executable", rc));
+        }
+        return candidate;
+    }
     const auto path = env.find(L"PATH");
     if (path == env.end())
         return std::unexpected(generic_error(std::errc::no_such_file_or_directory,
                                             "program search: child PATH is absent"));
     std::wstring_view remaining = path->second;
+    DWORD access_error = ERROR_SUCCESS;
     for (;;) {
         const auto separator = remaining.find(L';');
         auto directory = remaining.substr(0, separator);
@@ -224,13 +243,16 @@ result<std::filesystem::path> resolve_program(const command& cmd,
         const std::filesystem::path base(directory);
         if (!drive_relative(base)) {
             const auto candidate = (cwd / base / program).lexically_normal();
-            const DWORD attributes = GetFileAttributesW(candidate.c_str());
-            if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
-                return candidate;
+            const DWORD rc = executable_access(candidate);
+            if (!rc) return candidate;
+            if (!access_error && rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND
+                && rc != ERROR_INVALID_NAME && rc != ERROR_DIRECTORY)
+                access_error = rc;
         }
         if (separator == std::wstring_view::npos) break;
         remaining.remove_prefix(separator + 1);
     }
+    if (access_error) return std::unexpected(win_error("program search in child PATH", access_error));
     return std::unexpected(generic_error(std::errc::no_such_file_or_directory,
                                         "program search in child PATH"));
 }
@@ -343,23 +365,48 @@ result<unique_handle> inherit_standard(DWORD selector, bool input,
     return unique_handle(duplicate);
 }
 
+result<void> validate_inherited_handle(native_handle_type source) {
+    // Reject pseudo-handles before DuplicateHandle can turn them into
+    // real handles with unintended permissions.
+    DWORD flags = 0;
+    if (!GetHandleInformation(source, &flags))
+        return std::unexpected(win_error("GetHandleInformation inherited handle"));
+    return {};
+}
+
+result<unique_handle> duplicate_inheritable(native_handle_type source) {
+    HANDLE copy = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS))
+        return std::unexpected(win_error("DuplicateHandle inherited handle"));
+    return unique_handle(copy);
+}
+
+// The runtime API is optional even when building against older SDK headers.
+using pseudoconsole_handle = void*;
+constexpr DWORD_PTR pseudoconsole_attribute = ProcThreadAttributeValue(22, FALSE, TRUE, FALSE);
+
 class attribute_list {
     std::vector<std::byte> storage_;
     LPPROC_THREAD_ATTRIBUTE_LIST value_ = nullptr;
 public:
     ~attribute_list() { if (value_) DeleteProcThreadAttributeList(value_); }
-    result<void> initialize(std::span<HANDLE> handles) {
+    result<void> initialize(std::span<HANDLE> handles, pseudoconsole_handle console) {
+        const DWORD count = static_cast<DWORD>(!handles.empty()) + static_cast<DWORD>(console != nullptr);
         SIZE_T bytes = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        InitializeProcThreadAttributeList(nullptr, count, 0, &bytes);
         if (!bytes) return std::unexpected(win_error("InitializeProcThreadAttributeList size"));
         storage_.resize(bytes);
         auto* candidate = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage_.data());
-        if (!InitializeProcThreadAttributeList(candidate, 1, 0, &bytes))
+        if (!InitializeProcThreadAttributeList(candidate, count, 0, &bytes))
             return std::unexpected(win_error("InitializeProcThreadAttributeList"));
         value_ = candidate;
-        if (!UpdateProcThreadAttribute(value_, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        if (!handles.empty() && !UpdateProcThreadAttribute(value_, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                        handles.data(), handles.size_bytes(), nullptr, nullptr))
             return std::unexpected(win_error("UpdateProcThreadAttribute HANDLE_LIST"));
+        if (console && !UpdateProcThreadAttribute(value_, 0, pseudoconsole_attribute,
+                                                  console, sizeof(console), nullptr, nullptr))
+            return std::unexpected(win_error("UpdateProcThreadAttribute PSEUDOCONSOLE"));
         return {};
     }
     LPPROC_THREAD_ATTRIBUTE_LIST get() const noexcept { return value_; }
@@ -466,11 +513,86 @@ struct pipe_state {
         : handle(std::move(handle_)), event(std::move(event_)) {}
 };
 
+struct pseudoconsole {
+    using create_function = HRESULT (WINAPI*)(COORD, HANDLE, HANDLE, DWORD, pseudoconsole_handle*);
+    using close_function = void (WINAPI*)(pseudoconsole_handle);
+    using resize_function = HRESULT (WINAPI*)(pseudoconsole_handle, COORD);
+    pseudoconsole_handle value = nullptr;
+    close_function close = nullptr;
+    resize_function resize = nullptr;
+
+    result<void> create(COORD size, HANDLE input, HANDLE output) {
+        const auto module = GetModuleHandleW(L"kernel32.dll");
+        const auto create_console = reinterpret_cast<create_function>(
+            GetProcAddress(module, "CreatePseudoConsole"));
+        close = reinterpret_cast<decltype(close)>(GetProcAddress(module, "ClosePseudoConsole"));
+        resize = reinterpret_cast<decltype(resize)>(GetProcAddress(module, "ResizePseudoConsole"));
+        if (!create_console || !close || !resize)
+            return std::unexpected(generic_error(std::errc::operation_not_supported, "ConPTY is unavailable"));
+        const HRESULT rc = create_console(size, input, output, 0, &value);
+        if (rc == E_NOTIMPL || rc == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+            return std::unexpected(generic_error(std::errc::operation_not_supported, "ConPTY is unavailable"));
+        if (FAILED(rc)) return std::unexpected(win_error("CreatePseudoConsole", static_cast<DWORD>(rc)));
+        return {};
+    }
+
+    ~pseudoconsole() { if (value) close(value); }
+};
+
+std::chrono::microseconds cpu_microseconds(std::uint64_t ticks) noexcept {
+    return std::chrono::microseconds(ticks / 10);
+}
+
+std::uint64_t file_ticks(FILETIME time) noexcept {
+    return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+void record_io(resource_usage& usage, const IO_COUNTERS& counters) noexcept {
+    usage.read_operations = counters.ReadOperationCount;
+    usage.write_operations = counters.WriteOperationCount;
+    usage.read_bytes = counters.ReadTransferCount;
+    usage.write_bytes = counters.WriteTransferCount;
+}
+
 struct process_state {
     unique_handle handle;
+    unique_handle job;
+    pseudoconsole console;
     DWORD pid = 0;
     std::optional<exit_status> status;
+    std::optional<clock_type::time_point> usage_start;
+    std::optional<process_usage> usage;
+
+    void record_usage() noexcept {
+        auto& stats = usage.emplace();
+        stats.elapsed = clock_type::now() - *usage_start;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetProcessTimes(handle.get(), &created, &exited, &kernel, &user)) {
+            stats.child.user_cpu = cpu_microseconds(file_ticks(user));
+            stats.child.kernel_cpu = cpu_microseconds(file_ticks(kernel));
+        }
+        PROCESS_MEMORY_COUNTERS memory{};
+        memory.cb = sizeof(memory);
+        if (K32GetProcessMemoryInfo(handle.get(), &memory, sizeof(memory)) && memory.PeakWorkingSetSize)
+            stats.child.peak_resident_bytes = memory.PeakWorkingSetSize;
+        IO_COUNTERS counters{};
+        if (GetProcessIoCounters(handle.get(), &counters)) record_io(stats.child, counters);
+        if (!job) return;
+        JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION aggregate{};
+        const bool with_io = QueryInformationJobObject(job.get(), JobObjectBasicAndIoAccountingInformation,
+                                                       &aggregate, sizeof(aggregate), nullptr) != 0;
+        if (!with_io && !QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
+                                                  &aggregate.BasicInfo, sizeof(aggregate.BasicInfo), nullptr))
+            return;
+        auto& group = stats.group.emplace();
+        group.user_cpu = cpu_microseconds(static_cast<std::uint64_t>(aggregate.BasicInfo.TotalUserTime.QuadPart));
+        group.kernel_cpu = cpu_microseconds(static_cast<std::uint64_t>(aggregate.BasicInfo.TotalKernelTime.QuadPart));
+        stats.active_group_processes = aggregate.BasicInfo.ActiveProcesses;
+        if (with_io) record_io(group, aggregate.IoInfo);
+    }
+
     ~process_state() {
+        job.reset();
         if (handle && !status) {
             TerminateProcess(handle.get(), ERROR_PROCESS_ABORTED);
             WaitForSingleObject(handle.get(), INFINITE);
@@ -487,6 +609,15 @@ result<std::unique_ptr<detail::pipe_state>> make_pipe_state(unique_handle handle
     if (!event) return std::unexpected(event.error());
     return std::make_unique<detail::pipe_state>(std::move(handle), std::move(*event));
 }
+
+result<std::unique_ptr<detail::pipe_state>> adopt_pipe(unique_handle handle) {
+    if (!handle || GetFileType(handle.get()) != FILE_TYPE_PIPE)
+        return std::unexpected(generic_error(std::errc::invalid_argument, "adopt pipe type"));
+    if (!SetHandleInformation(handle.get(), HANDLE_FLAG_INHERIT, 0))
+        return std::unexpected(win_error("SetHandleInformation(adopt pipe)"));
+    return make_pipe_state(std::move(handle));
+}
+
 
 result<std::size_t> blocking_io(detail::pipe_state& pipe, bool input, void* data,
                                 std::size_t size, std::optional<milliseconds> timeout,
@@ -539,6 +670,20 @@ pipe_reader::~pipe_reader() = default;
 pipe_reader::pipe_reader(pipe_reader&&) noexcept = default;
 pipe_reader& pipe_reader::operator=(pipe_reader&&) noexcept = default;
 bool pipe_reader::valid() const noexcept { return state_ && static_cast<bool>(state_->handle); }
+native_handle_type pipe_reader::native_handle() const noexcept {
+    return valid() ? state_->handle.get() : invalid_native_handle;
+}
+native_handle_type pipe_reader::release() noexcept {
+    if (!valid()) return invalid_native_handle;
+    const auto handle = state_->handle.release();
+    state_.reset();
+    return handle;
+}
+result<pipe_reader> pipe_reader::adopt(native_handle_type handle) {
+    auto state = adopt_pipe(unique_handle(handle));
+    if (!state) return std::unexpected(std::move(state.error()));
+    return pipe_reader(std::move(*state));
+}
 void pipe_reader::close() noexcept { state_.reset(); }
 result<std::size_t> pipe_reader::read_some(std::span<std::byte> buffer,
                                           std::optional<milliseconds> timeout,
@@ -553,6 +698,20 @@ pipe_writer::~pipe_writer() = default;
 pipe_writer::pipe_writer(pipe_writer&&) noexcept = default;
 pipe_writer& pipe_writer::operator=(pipe_writer&&) noexcept = default;
 bool pipe_writer::valid() const noexcept { return state_ && static_cast<bool>(state_->handle); }
+native_handle_type pipe_writer::native_handle() const noexcept {
+    return valid() ? state_->handle.get() : invalid_native_handle;
+}
+native_handle_type pipe_writer::release() noexcept {
+    if (!valid()) return invalid_native_handle;
+    const auto handle = state_->handle.release();
+    state_.reset();
+    return handle;
+}
+result<pipe_writer> pipe_writer::adopt(native_handle_type handle) {
+    auto state = adopt_pipe(unique_handle(handle));
+    if (!state) return std::unexpected(std::move(state.error()));
+    return pipe_writer(std::move(*state));
+}
 void pipe_writer::close() noexcept { state_.reset(); }
 result<std::size_t> pipe_writer::write_some(std::span<const std::byte> buffer,
                                           std::optional<milliseconds> timeout,
@@ -584,8 +743,40 @@ process& process::operator=(process&& other) noexcept {
 }
 bool process::valid() const noexcept { return state_ && static_cast<bool>(state_->handle); }
 std::uint64_t process::id() const noexcept { return state_ ? state_->pid : 0; }
+native_handle_type process::native_handle() const noexcept {
+    return valid() ? state_->handle.get() : invalid_native_handle;
+}
 
-result<process> process::spawn(const command& cmd) {
+result<native_pipe> native_pipe::create() {
+    HANDLE reader = nullptr, writer = nullptr;
+    if (!CreatePipe(&reader, &writer, nullptr, 0))
+        return std::unexpected(win_error("CreatePipe"));
+    return native_pipe(reader, writer);
+}
+
+void native_pipe::close_read() noexcept { unique_handle handle(std::exchange(read_, nullptr)); }
+void native_pipe::close_write() noexcept { unique_handle handle(std::exchange(write_, nullptr)); }
+
+result<std::filesystem::path> which(const std::filesystem::path& program, const which_options& options) {
+    const command cmd{.program = program, .cwd = options.cwd, .env = options.env,
+                      .search_path = options.search_path};
+    auto env = make_environment(cmd.env);
+    if (!env) return std::unexpected(std::move(env.error()));
+    auto cwd = effective_cwd(cmd);
+    if (!cwd) return std::unexpected(std::move(cwd.error()));
+    return resolve_program(cmd, *cwd, *env, true);
+}
+
+result<void> detail::terminal_access::resize(process& child, unsigned columns, unsigned rows) {
+    auto& console = child.state_->console;
+    const HRESULT rc = console.resize(console.value, {static_cast<SHORT>(columns), static_cast<SHORT>(rows)});
+    if (FAILED(rc)) return std::unexpected(win_error("ResizePseudoConsole", static_cast<DWORD>(rc)));
+    return {};
+}
+
+result<process> process::spawn_impl(const command& cmd, const detail::terminal_settings* terminal) {
+    if (terminal && terminal->raw)
+        return std::unexpected(generic_error(std::errc::operation_not_supported, "initial raw ConPTY mode"));
     if (cmd.in.kind == redirect_kind::stdout_stream || cmd.out.kind == redirect_kind::stdout_stream)
         return std::unexpected(generic_error(std::errc::invalid_argument, "only stderr can merge into stdout"));
     auto environment = make_environment(cmd.env);
@@ -603,8 +794,18 @@ result<process> process::spawn(const command& cmd) {
     }
     if (command_line.size() >= 32767)
         return std::unexpected(generic_error(std::errc::argument_list_too_long, "CreateProcessW command line"));
-    auto env_block = environment_block(*environment);
 
+    // Validate all borrowed sources before allocating any child-side handles.
+    for (const auto* spec : {&cmd.in, &cmd.out, &cmd.err}) {
+        if (spec->kind == redirect_kind::native) {
+            auto valid = validate_inherited_handle(spec->handle);
+            if (!valid) return std::unexpected(std::move(valid.error()));
+        }
+    }
+    for (const auto& mapping : cmd.extra_handles) {
+        auto valid = validate_inherited_handle(mapping.source);
+        if (!valid) return std::unexpected(std::move(valid.error()));
+    }
     process child;
     // Allocate ownership before CreateProcessW so an allocation failure cannot
     // orphan a successfully created child.
@@ -613,56 +814,122 @@ result<process> process::spawn(const command& cmd) {
     std::array<HANDLE, 3> standard{};
     std::array<const redirect*, 3> specs{&cmd.in, &cmd.out, &cmd.err};
     constexpr std::array<DWORD, 3> selectors{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    for (std::size_t index = 0; index < specs.size(); ++index) {
-        const auto& spec = *specs[index];
-        if (spec.kind == redirect_kind::stdout_stream) {
-            standard[index] = standard[1];
-            continue;
+    if (terminal) {
+        auto input = make_pipe_pair(true);
+        if (!input) return std::unexpected(std::move(input.error()));
+        auto output = make_pipe_pair(false);
+        if (!output) return std::unexpected(std::move(output.error()));
+        for (auto handle : {input->child.get(), output->child.get()})
+            if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0))
+                return std::unexpected(win_error("SetHandleInformation ConPTY pipe"));
+        auto writer = make_pipe_state(std::move(input->parent));
+        if (!writer) return std::unexpected(std::move(writer.error()));
+        auto reader = make_pipe_state(std::move(output->parent));
+        if (!reader) return std::unexpected(std::move(reader.error()));
+        child.input_ = pipe_writer(std::move(*writer));
+        child.output_ = pipe_reader(std::move(*reader));
+        auto created = child.state_->console.create(
+            {static_cast<SHORT>(terminal->columns), static_cast<SHORT>(terminal->rows)},
+            input->child.get(), output->child.get());
+        if (!created) return std::unexpected(std::move(created.error()));
+    } else {
+        for (std::size_t index = 0; index < specs.size(); ++index) {
+            const auto& spec = *specs[index];
+            if (spec.kind == redirect_kind::stdout_stream) {
+                standard[index] = standard[1];
+                continue;
+            }
+            if (spec.kind == redirect_kind::pipe) {
+                auto pair = make_pipe_pair(index == 0);
+                if (!pair) return std::unexpected(pair.error());
+                auto state = make_pipe_state(std::move(pair->parent));
+                if (!state) return std::unexpected(state.error());
+                if (index == 0) child.input_ = pipe_writer(std::move(*state));
+                else if (index == 1) child.output_ = pipe_reader(std::move(*state));
+                else child.error_ = pipe_reader(std::move(*state));
+                child_ends[index] = std::move(pair->child);
+            } else if (spec.kind == redirect_kind::native) {
+                auto copy = duplicate_inheritable(spec.handle);
+                if (!copy) return std::unexpected(std::move(copy.error()));
+                child_ends[index] = std::move(*copy);
+            } else if (spec.kind == redirect_kind::inherit) {
+                auto inherited = inherit_standard(selectors[index], index == 0, *cwd);
+                if (!inherited) return std::unexpected(inherited.error());
+                child_ends[index] = std::move(*inherited);
+            } else if (spec.kind == redirect_kind::file || spec.kind == redirect_kind::null) {
+                auto file = open_redirect(spec, index == 0, *cwd);
+                if (!file) return std::unexpected(file.error());
+                child_ends[index] = std::move(*file);
+            } else {
+                return std::unexpected(generic_error(std::errc::invalid_argument, "redirection kind"));
+            }
+            standard[index] = child_ends[index].get();
         }
-        if (spec.kind == redirect_kind::pipe) {
-            auto pair = make_pipe_pair(index == 0);
-            if (!pair) return std::unexpected(pair.error());
-            auto state = make_pipe_state(std::move(pair->parent));
-            if (!state) return std::unexpected(state.error());
-            if (index == 0) child.input_ = pipe_writer(std::move(*state));
-            else if (index == 1) child.output_ = pipe_reader(std::move(*state));
-            else child.error_ = pipe_reader(std::move(*state));
-            child_ends[index] = std::move(pair->child);
-        } else if (spec.kind == redirect_kind::inherit) {
-            auto inherited = inherit_standard(selectors[index], index == 0, *cwd);
-            if (!inherited) return std::unexpected(inherited.error());
-            child_ends[index] = std::move(*inherited);
-        } else if (spec.kind == redirect_kind::file || spec.kind == redirect_kind::null) {
-            auto file = open_redirect(spec, index == 0, *cwd);
-            if (!file) return std::unexpected(file.error());
-            child_ends[index] = std::move(*file);
-        } else {
-            return std::unexpected(generic_error(std::errc::invalid_argument, "redirection kind"));
-        }
-        standard[index] = child_ends[index].get();
     }
-    auto inherited = standard;
-    const auto unique_end = std::unique(inherited.begin(), inherited.end());
-    // stdout/stderr is the only possible duplicate, adjacent in this array.
+    std::vector<HANDLE> inherited;
+    if (!terminal) inherited.assign(standard.begin(), standard.end());
+    inherited.erase(std::unique(inherited.begin(), inherited.end()), inherited.end());
+    std::vector<unique_handle> extras;
+    extras.reserve(cmd.extra_handles.size());
+    for (const auto& mapping : cmd.extra_handles) {
+        auto name = from_utf8(mapping.variable, "inherited handle variable");
+        if (!name) return std::unexpected(std::move(name.error()));
+        if (name->empty() || name->find(L'=') != std::wstring::npos)
+            return std::unexpected(generic_error(std::errc::invalid_argument, "inherited handle variable"));
+        // Preserve executable lookup semantics even when PATH was absent.
+        if (CompareStringOrdinal(name->c_str(), -1, L"PATH", -1, TRUE) == CSTR_EQUAL ||
+            environment->contains(*name))
+            return std::unexpected(generic_error(std::errc::invalid_argument, "inherited handle variable collision"));
+        auto copy = duplicate_inheritable(mapping.source);
+        if (!copy) return std::unexpected(std::move(copy.error()));
+        const auto handle = copy->get();
+        environment->emplace(std::move(*name), std::to_wstring(reinterpret_cast<std::uintptr_t>(handle)));
+        inherited.push_back(handle);
+        extras.push_back(std::move(*copy));
+    }
+    auto env_block = environment_block(*environment);
     attribute_list attributes;
-    auto initialized = attributes.initialize(std::span(inherited.begin(), unique_end));
+    auto initialized = attributes.initialize(inherited, child.state_->console.value);
     if (!initialized) return std::unexpected(initialized.error());
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    if (!terminal) startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = standard[0];
     startup.StartupInfo.hStdOutput = standard[1];
     startup.StartupInfo.hStdError = standard[2];
     startup.lpAttributeList = attributes.get();
+    unique_handle job;
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if (cmd.process_group == group::new_group) {
+        job.reset(CreateJobObjectW(nullptr, nullptr));
+        if (!job) return std::unexpected(win_error("CreateJobObjectW"));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            return std::unexpected(win_error("SetInformationJobObject"));
+        flags |= CREATE_SUSPENDED;
+    }
     PROCESS_INFORMATION info{};
-    if (!CreateProcessW(program->c_str(), command_line.data(), nullptr, nullptr, TRUE,
-                         EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+    if (cmd.collect_usage) child.state_->usage_start = clock_type::now();
+    if (!CreateProcessW(program->c_str(), command_line.data(), nullptr, nullptr, !inherited.empty(),
+                         flags,
                          env_block.data(), cwd->c_str(), &startup.StartupInfo, &info))
         return std::unexpected(win_error("CreateProcessW"));
     child.state_->handle.reset(info.hProcess);
     child.state_->pid = info.dwProcessId;
     unique_handle thread(info.hThread);
+    if (job) {
+        if (!AssignProcessToJobObject(job.get(), child.state_->handle.get()))
+            return std::unexpected(win_error("AssignProcessToJobObject"));
+        child.state_->job = std::move(job);
+        if (ResumeThread(thread.get()) == static_cast<DWORD>(-1))
+            return std::unexpected(win_error("ResumeThread"));
+    }
     return child;
+}
+
+std::optional<process_usage> process::usage() const noexcept {
+    return state_ ? state_->usage : std::nullopt;
 }
 
 result<std::optional<exit_status>> process::try_wait() {
@@ -674,6 +941,8 @@ result<std::optional<exit_status>> process::try_wait() {
     DWORD code = 0;
     if (!GetExitCodeProcess(state_->handle.get(), &code))
         return std::unexpected(win_error("GetExitCodeProcess"));
+    if (state_->usage_start) state_->record_usage();
+    state_->job.reset();
     state_->status = exit_status{code, 0};
     return state_->status;
 }
@@ -711,10 +980,31 @@ result<exit_status> process::wait(std::optional<milliseconds> timeout, std::stop
     }
 }
 
+result<void> process::interrupt() {
+    auto current = try_wait();
+    if (!current) return std::unexpected(std::move(current.error()));
+    if (!*current)
+        return std::unexpected(generic_error(std::errc::operation_not_supported, "interrupt"));
+    return {};
+}
+
+result<void> process::request_exit() {
+    auto current = try_wait();
+    if (!current) return std::unexpected(std::move(current.error()));
+    if (!*current)
+        return std::unexpected(generic_error(std::errc::operation_not_supported, "request_exit"));
+    return {};
+}
+
 result<void> process::terminate() {
     auto current = try_wait();
     if (!current) return std::unexpected(current.error());
     if (*current) return {};
+    if (state_->job) {
+        if (!TerminateJobObject(state_->job.get(), ERROR_PROCESS_ABORTED))
+            return std::unexpected(win_error("TerminateJobObject"));
+        return {};
+    }
     if (!TerminateProcess(state_->handle.get(), ERROR_PROCESS_ABORTED)) {
         const auto failure = GetLastError();
         current = try_wait();
@@ -724,7 +1014,7 @@ result<void> process::terminate() {
     return {};
 }
 
-result<completion> process::communicate(const io_options& options) {
+result<completion> process::pump(const io_options& options, const shutdown_options* shutdown) {
     if (!valid()) return std::unexpected(generic_error(std::errc::no_child_process, "communicate"));
     if (!options.buffer_size || options.buffer_size > MAXDWORD
         || (options.timeout && options.timeout->count() < 0)
@@ -735,7 +1025,8 @@ result<completion> process::communicate(const io_options& options) {
 
     try {
         completion result;
-        const auto deadline = make_deadline(options.timeout);
+        auto deadline = make_deadline(shutdown ? std::optional(shutdown->grace_period) : options.timeout);
+        bool requested_exit = false;
         deadline_type drain_deadline;
         unique_handle stop_event;
         if (options.stop.stop_possible()) {
@@ -803,9 +1094,13 @@ result<completion> process::communicate(const io_options& options) {
         };
         auto emergency_cleanup = [&] {
             close_input();
-            if (auto killed = terminate(); !killed) fail(killed.error());
-            if (auto status = wait(); status) result.status = *status;
-            else fail(status.error());
+            if (auto killed = terminate(); !killed) {
+                fail(killed.error());
+            } else if (auto status = wait(); status) {
+                result.status = *status;
+            } else {
+                fail(status.error());
+            }
             // On abort, retain promptly available output without adding the normal
             // post-exit grace period to an already elapsed timeout. A finite quota
             // also prevents a surviving descendant from keeping this loop busy.
@@ -819,7 +1114,7 @@ result<completion> process::communicate(const io_options& options) {
             close_outputs();
         };
 
-        if (options.input.empty()) close_input();
+        if (options.input.empty() && (!shutdown || shutdown->close_stdin)) close_input();
         for (;;) {
             auto status = try_wait();
             if (!status) { fail(status.error()); break; }
@@ -835,14 +1130,31 @@ result<completion> process::communicate(const io_options& options) {
                 result.reason = completion_reason::cancelled;
                 break;
             }
-            if (deadline && clock_type::now() >= *deadline) {
+            if (shutdown && *status) deadline.reset();
+            if (shutdown && deadline && clock_type::now() >= *deadline) {
+                if (!requested_exit) {
+                    auto requested = request_exit();
+                    if (!requested && requested.error().code != std::errc::operation_not_supported)
+                        return std::unexpected(std::move(requested.error()));
+                    requested_exit = true;
+                    deadline = make_deadline(shutdown->terminate_after);
+                } else {
+                    if (!shutdown->force)
+                        return std::unexpected(error{std::make_error_code(std::errc::timed_out), "shutdown"});
+                    auto killed = terminate();
+                    if (!killed) return std::unexpected(std::move(killed.error()));
+                    deadline.reset();
+                }
+                continue;
+            }
+            if (!shutdown && deadline && clock_type::now() >= *deadline) {
                 result.reason = completion_reason::timed_out;
                 break;
             }
             bool progress = false;
             // Each iteration advances every channel at most once. A perpetually
             // readable stdout cannot starve stderr, stdin, or cancellation.
-            if (input_.valid()) {
+            if (!shutdown && input_.valid()) {
                 const auto offset = static_cast<std::size_t>(result.input_bytes);
                 const auto remaining = options.input.size() - offset;
                 auto written = input_request.pending ? input_request.finish(true)
@@ -887,8 +1199,10 @@ result<completion> process::communicate(const io_options& options) {
                                                         remaining_ms(earlier(deadline, drain_deadline)));
             if (waited == WAIT_FAILED) { fail(win_error("WaitForMultipleObjects communicate")); break; }
         }
-        if (result.reason != completion_reason::exited && result.reason != completion_reason::drain_timeout)
+        if (result.reason != completion_reason::exited && result.reason != completion_reason::drain_timeout) {
+            if (shutdown) return std::unexpected(std::move(*result.failure));
             emergency_cleanup();
+        }
         else {
             close_input();
             close_outputs();
@@ -902,10 +1216,12 @@ result<completion> process::communicate(const io_options& options) {
         // The io_request destructors have already cancelled/reaped pending I/O
         // before its buffers were destroyed. Native cleanup cannot allocate or
         // throw, including when the original exception was std::bad_alloc.
-        input_.close();
-        output_.close();
-        error_.close();
-        state_.reset();
+        if (!shutdown) {
+            input_.close();
+            output_.close();
+            error_.close();
+            state_.reset();
+        }
         throw;
     }
 }
