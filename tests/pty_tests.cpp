@@ -2,6 +2,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <expected>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -27,12 +28,12 @@ void require(bool condition, const char* message) {
 }
 
 template<class T>
-T must(cxxproc::result<T> result) {
+T must(cxxproc::result<T>&& result) {
     if (!result) throw std::runtime_error(result.error().message());
     return std::move(*result);
 }
 
-void must(cxxproc::result<void> result) {
+void must(cxxproc::result<void>&& result) {
     if (!result) throw std::runtime_error(result.error().message());
 }
 

@@ -60,10 +60,6 @@ public:
     result<void> terminate() { return child_.terminate(); }
 };
 
-inline result<terminal> spawn_pty(const command& cmd, const pty_options& options = {}) {
-    auto child = detail::terminal_access::spawn(cmd, {options.columns, options.rows, options.raw});
-    if (!child) return std::unexpected(std::move(child.error()));
-    return terminal(std::move(*child));
-}
+result<terminal> spawn_pty(const command& cmd, const pty_options& options = {});
 
 } // namespace cxxproc

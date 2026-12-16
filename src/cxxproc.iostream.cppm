@@ -337,15 +337,3 @@ public:
 };
 
 } // namespace cxxproc
-
-// Anchor virtual destruction in this module. Besides keeping implementation
-// details out of importers, this avoids GCC 14's missing optional<error>
-// destructor instantiation when an importer emits a virtual destructor thunk.
-namespace cxxproc::detail {
-input_buffer::~input_buffer() = default;
-output_buffer::~output_buffer() = default;
-}
-namespace cxxproc {
-pipe_istream::~pipe_istream() = default;
-pipe_ostream::~pipe_ostream() = default;
-}

@@ -21,7 +21,7 @@ void require(bool condition, const char* message) {
 }
 
 template<class T>
-T must(cxxproc::result<T> result) {
+T must(cxxproc::result<T>&& result) {
     if (!result) throw std::runtime_error(result.error().message());
     return std::move(*result);
 }
