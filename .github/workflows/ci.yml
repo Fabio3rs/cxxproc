@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (Clang 20)
+            os: ubuntu-24.04
+            configure: -G Ninja -DCMAKE_CXX_COMPILER=clang++-20 -DCMAKE_BUILD_TYPE=Release
+          - name: Windows (MSVC)
+            os: windows-2022
+            configure: -G "Visual Studio 17 2022" -A x64
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-20 clang-tools-20 g++-14
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build ${{ matrix.configure }}
+          -DCXXPROC_IMPORT_STD=OFF
+          -DCXXPROC_BUILD_BENCHMARKS=OFF
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Test
+        run: ctest --test-dir build --build-config Release --output-on-failure --no-tests=error
