@@ -893,7 +893,9 @@ result<process> process::spawn_impl(const command& cmd, const detail::terminal_s
     if (!initialized) return std::unexpected(initialized.error());
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
-    if (!terminal) startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    // For ConPTY, the null standard handles let Windows attach the console's
+    // handles instead of copying redirected standard handles from the parent.
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = standard[0];
     startup.StartupInfo.hStdOutput = standard[1];
     startup.StartupInfo.hStdError = standard[2];
