@@ -1,0 +1,3 @@
+# A interface da libstdc++ em std.cppm exporta declarações no namespace std.
+InheritParentConfig: true
+Checks: '-bugprone-std-namespace-modification'

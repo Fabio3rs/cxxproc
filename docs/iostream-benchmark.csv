@@ -1,0 +1,7 @@
+case,bytes,samples,median_ms,min_ms,max_ms,mib_per_second
+raw_bulk,16777216,5,11.990,7.200,18.891,1334.427
+ostream_bulk_buffer0,16777216,5,19.127,7.103,46.600,836.519
+ostream_bulk_buffer8192,16777216,5,8.870,7.149,9.259,1803.776
+raw_preformatted_records,105386,5,1.581,1.415,4.903,63.571
+ostream_records_buffer0,105386,5,20.460,18.986,21.714,4.912
+ostream_records_buffer8192,105386,5,1.605,1.522,2.033,62.606

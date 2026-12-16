@@ -1,0 +1,15 @@
+{
+    "version": 1,
+    "revision": 1,
+    "modules": [{
+        "logical-name": "std",
+        "source-path": "std.cppm",
+        "is-interface": true,
+        "is-std-library": true,
+        "local-arguments": {
+            "vendor": {
+                "compile-options": ["-Wno-reserved-module-identifier"]
+            }
+        }
+    }]
+}
